@@ -179,6 +179,14 @@ ControlPhone miễn phí và sẽ luôn miễn phí. Nếu phần mềm giúp b�
 
 Hãy kiểm tra đúng mạng (BNB Smart Chain hoặc Ethereum) trước khi gửi tiền mã hoá.
 
+## 🔗 Dự án khác
+
+- **[open-phone-database](https://github.com/mahiepit/open-phone-database)**: tra mã máy, thông số, User-Agent của điện thoại Android và iOS, kiểm tra máy thật
+- **[ChuotVan](https://github.com/mahiepit/ChuotVan)**: biến văn AI, văn dịch máy thành tiếng Việt tự nhiên
+- **[DiaChiMoi](https://github.com/mahiepit/DiaChiMoi)**: chuyển địa chỉ cũ sang đơn vị hành chính mới sau sáp nhập 2025
+- **[SkillLint](https://github.com/mahiepit/SkillLint)**: kiểm tra SKILL.md có hợp lệ và chạy được trên mọi agent
+- **[PaperViet](https://github.com/mahiepit/PaperViet)**: đọc bài báo khoa học tiếng Anh bằng tiếng Việt
+
 ## 📄 Giấy phép
 
 [MIT](LICENSE) © Thảo Gia. Thành phần bên thứ ba (scrcpy, adb, ws, Node.js) được liệt kê trong [NOTICE.md](NOTICE.md).

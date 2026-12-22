@@ -161,6 +161,14 @@ ControlPhone is free and always will be. If it saves you time or money, a donati
 
 Please double-check the network (BNB Smart Chain or Ethereum) before sending crypto.
 
+## 🔗 More projects
+
+- **[open-phone-database](https://github.com/mahiepit/open-phone-database)**: Android and iOS device models, specs and User-Agents, with a real-device check
+- **[ChuotVan](https://github.com/mahiepit/ChuotVan)**: turn AI-sounding Vietnamese into natural Vietnamese
+- **[DiaChiMoi](https://github.com/mahiepit/DiaChiMoi)**: convert old Vietnamese addresses to the 2025 administrative units
+- **[SkillLint](https://github.com/mahiepit/SkillLint)**: lint Agent Skills (SKILL.md) for every coding agent
+- **[PaperViet](https://github.com/mahiepit/PaperViet)**: read English research papers in Vietnamese
+
 ## 🧩 How it works
 
 ```
