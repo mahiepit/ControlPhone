@@ -100,7 +100,7 @@ public sealed class PhoneDevice : INotifyPropertyChanged
     public string OverlaySub =>
         Pending ? I18n.T(Error)
         : Status == "connecting" && StartFails > 0 && LastStartError != ""
-            ? I18n.T(LastStartError[..Math.Min(220, LastStartError.Length)]) + (StartFails >= 3 ? "\n" + I18n.T("Tự thử lại mỗi phút · nhật ký: data\\logs") : "")
+            ? I18n.T(LastStartError[..Math.Min(220, LastStartError.Length)]) + (StartFails >= 3 ? "\n" + I18n.T("Tự thử lại (cách nhau tối đa 30 giây) · nhật ký: data\\logs") : "")
         : Paused && IsOnline && !Zoomed ? I18n.T("Vẫn điều khiển được")
         // máy ở màn hình sạc (LPM) không hiện trên USB: chỉ còn cách bấm nút nguồn
         : Status == "offline" && AutoBootTarget && !AutoBootOk ? I18n.T("Chưa có autoboot: máy có thể đang ở màn hình sạc — bấm nút nguồn máy này một lần")
@@ -119,6 +119,8 @@ public sealed class PhoneDevice : INotifyPropertyChanged
     internal int RestartDelayMs = 1000;
     /// <summary>Số lần liên tiếp không khởi động được scrcpy-server + lỗi gần nhất (giữ hiện trên ô trong lúc thử lại).</summary>
     internal int StartFails;
+    /// <summary>Số thứ tự lệnh đổi USB ↔ WiFi gần nhất: lệnh cũ còn chạy dở mà đã có lệnh mới thì bỏ (lệnh bấm sau cùng thắng).</summary>
+    internal int SwitchSeq;
     internal string LastStartError = "";
     internal CancellationTokenSource? RestartCts;
     internal int InfoBusy, ProbeFails;
@@ -151,4 +153,14 @@ public sealed class PhoneDevice : INotifyPropertyChanged
     void Raise(string n) => PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(n));
     /// <summary>Cập nhật mọi ràng buộc hiển thị của ô.</summary>
     public void Changed() => PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(string.Empty));
+    /// <summary>Chỉ nhiệt độ pin đổi (nằm trong chú thích khi trỏ chuột): không bắt cả ô vẽ lại.</summary>
+    internal void TempChanged() => Raise(nameof(BatteryTip));
+
+    /// <summary>Máy bị xoá khỏi danh sách: trả lại bộ nhớ của các bộ giải mã (bộ nhớ FFmpeg, .NET không tự dọn).</summary>
+    internal void DisposeDecoders()
+    {
+        BoostReady = false;
+        ThumbDecoder?.Dispose(); HqDecoder?.Dispose(); BoostDecoder?.Dispose();
+        ThumbDecoder = HqDecoder = BoostDecoder = null;
+    }
 }

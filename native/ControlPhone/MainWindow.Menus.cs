@@ -56,6 +56,22 @@ public partial class MainWindow
         TextB("URL", "link", "Mở đường dẫn", DlgUrl);
         TextB("Shell", "terminal", "Chạy lệnh ADB shell", () => DlgShell(null));
         TextB("Chụp", "camera", "Chụp màn hình các máy đã chọn", () => Batch("screenshot", SelIds(), null, "Chụp màn hình"));
+        Button? conn = null;
+        conn = Ui.Btn("Kết nối", "wifi", "Btn", (_, _) =>
+        {
+            var ids = SelIds();
+            if (ids.Count == 0) return;
+            Ui.ShowMenu(
+            [
+                .. ConnItems(ids),
+                null,
+                new("OTG/LAN: bật ADB qua mạng (trước khi chuyển box sang OTG)", "wifi", LanPrepSel),
+                new("ROOT: bật ADB WiFi cố định (cổng 5555)", "shield", RootAdbWifi),
+                new("Kết nối lại luồng hình", "refresh", () => RestartStreams(ids)),
+            ], conn);
+        });
+        conn.ToolTip = T("Chuyển USB ↔ WiFi / LAN cho tất cả máy đang chọn"); conn.Margin = new Thickness(0, 2, 4, 2);
+        ActionBar.Children.Add(conn);
         var more = new Button { Content = Icons.Get("more"), ToolTip = T("Thêm"), Margin = new Thickness(0, 2, 4, 2) };
         more.SetResourceReference(StyleProperty, "IconBtn");
         more.Click += (_, _) => Ui.ShowMenu(MoreMenu(), more);
@@ -65,7 +81,14 @@ public partial class MainWindow
     BatchTask? Batch(string op, List<string> ids, Dictionary<string, object?>? p, string title, bool openResults = false)
     {
         if (ids.Count == 0) return null;
-        try { return actions.RunBatch(op, ids, p, title, openResults); }
+        try
+        {
+            var task = actions.RunBatch(op, ids, p, title, openResults);
+            // máy mất kết nối không nhận được lệnh: nói rõ, trước đây bấm mà không thấy gì xảy ra
+            if (task == null) Ui.Toast("Máy đang mất kết nối", "err");
+            else if (task.Total < ids.Count) Ui.Toast(T("{0} máy đang mất kết nối: không nhận được lệnh này", ids.Count - task.Total), "err", 5000);
+            return task;
+        }
         catch (Exception e) { Ui.Toast(e.Message, "err"); return null; }
     }
 
@@ -84,8 +107,7 @@ public partial class MainWindow
         new("Bàn phím điện thoại: TẮT (chỉ nhập từ PC)", "keyboard", () => Batch("pckbd", SelIds(), null, "Chỉ nhập từ PC", true)),
         new("Bàn phím điện thoại: BẬT lại", "keyboard", () => Batch("phonekbd", SelIds(), null, "Bật lại bàn phím điện thoại", true)),
         null,
-        new("USB → WiFi (giữ kết nối không dây)", "wifi", () => ToWifi(SelIds())),
-        new("WiFi → USB (ngắt WiFi ADB)", "usb", () => ToUsb(SelIds())),
+        .. ConnItems(SelIds(quiet: true)),
         new("ROOT: kiểm tra quyền root", "shield", () => Batch("rootcheck", SelIds(), null, "Kiểm tra root", true)),
         new("ROOT: cấy khoá uỷ quyền (khỏi hỏi \"Cho phép gỡ lỗi USB\")", "key", () => Batch("pushkey", SelIds(), null, "Cấy khoá uỷ quyền", true)),
         new("ROOT: bật ADB WiFi cố định (cổng 5555)", "shield", RootAdbWifi),
@@ -95,9 +117,33 @@ public partial class MainWindow
         Store.State.Solo != null ? new MenuSpec("Hiện lại tất cả máy", "grid", () => SetSolo(null)) : null,
         new("Tạm dừng xem các máy đã chọn", "pause", () => SetPaused(SelIds(), true)),
         new("Tiếp tục xem các máy đã chọn", "play", () => SetPaused(SelIds(), false)),
-        new("Kết nối lại luồng hình", "refresh", () => { foreach (var id in SelIds()) if (manager.Get(id) is { } d) manager.RestartSessions(d); Ui.Toast("Đang kết nối lại…"); }),
+        new("Kết nối lại luồng hình", "refresh", () => RestartStreams(SelIds())),
         new("Khởi động lại điện thoại…", "power", RebootSel, Danger: true),
     ];
+
+    void RestartStreams(List<string> ids)
+    {
+        if (ids.Count == 0) return;
+        foreach (var id in ids) if (manager.Get(id) is { Pending: false, ActiveAddr: not null } d) manager.RestartSessions(d);
+        Ui.Toast("Đang kết nối lại…");
+    }
+
+    /// <summary>
+    /// Các máy chịu tác động khi đổi kết nối từ menu của máy d: d nằm trong nhóm đang chọn thì CẢ NHÓM (kể cả khi đã tắt đồng bộ thao
+    /// tác bằng F3 — đây là thao tác quản lý, số máy ghi rõ trên menu và được hỏi lại).
+    /// </summary>
+    List<string> ConnTargets(PhoneDevice d) => selected.Count > 1 && selected.Contains(d.Id) ? SelIds(quiet: true) : [d.Id];
+
+    /// <summary>Mục menu đổi kết nối: mỗi chiều chỉ tính những máy đang ở đầu bên kia (nhóm lẫn lộn thì hiện cả 2 chiều).</summary>
+    IEnumerable<MenuSpec?> ConnItems(List<string> ids)
+    {
+        var on = ids.Select(manager.Get).Where(x => x is { Pending: false, ActiveAddr: not null, InRecovery: false }).Cast<PhoneDevice>().ToList();
+        var usb = on.Where(x => x.Transport == "usb").Select(x => x.Id).ToList();
+        var net = on.Where(x => x.Transport == "wifi").Select(x => x.Id).ToList();
+        string N(int n) => ids.Count > 1 ? T(" ({0} máy)", n) : "";
+        if (usb.Count > 0) yield return new MenuSpec(T("USB → WiFi / LAN") + N(usb.Count), "wifi", () => ToWifi(usb));
+        if (net.Count > 0) yield return new MenuSpec(T("WiFi / LAN → USB") + N(net.Count), "usb", () => ToUsb(net));
+    }
 
     // Lệnh ADB soạn sẵn (quản lý / xem thông tin — không phải tự động hoá)
     sealed record AdbPreset(string Label, string Icon, string Cmd, bool Show = false, string? Confirm = null);
@@ -197,7 +243,7 @@ public partial class MainWindow
             new("Xem ảnh chụp màn hình", "camera", () => _ = SaveShot(d, open: true)),
             new("Mở bằng scrcpy gốc", "monitor", () => OpenScrcpy(d)),
             null,
-            d.HasWifi ? new("WiFi → USB", "usb", () => ToUsb(one)) : new("USB → WiFi", "wifi", () => ToWifi(one)),
+            .. ConnItems(ConnTargets(d)),
             new("Kết nối lại luồng hình", "refresh", () => manager.RestartSessions(d)),
             new("Khởi động lại máy", "power", () =>
             {
@@ -280,17 +326,23 @@ public partial class MainWindow
         if (ids.Count == 0) return;
         // adb tcpip khởi động lại adbd: máy root được cấy khoá tự động; máy không root chỉ an toàn nếu đã "Luôn cho phép"
         int noRoot = ids.Count(id => manager.Get(id)?.Root != true);
-        if (noRoot > 0 && !Ui.Confirm("USB → WiFi", T("{0} máy không root: chuyển WiFi sẽ khởi động lại ADB trên máy. Nếu lúc cho phép gỡ lỗi chưa tick \"Luôn cho phép từ máy tính này\", máy sẽ hỏi uỷ quyền lại (máy không màn hình sẽ mất kết nối). Tiếp tục?", noRoot), "Chuyển WiFi", true)) return;
-        Batch("tcpip", ids, null, "USB → WiFi", true);
+        var ask = new List<string>();
+        if (ids.Count > 1) ask.Add(T("Chuyển {0} máy sang kết nối WiFi / LAN? Máy nào không nối được qua mạng thì giữ nguyên USB.", ids.Count));
+        if (noRoot > 0) ask.Add(T("{0} máy không root: chuyển WiFi sẽ khởi động lại ADB trên máy. Nếu lúc cho phép gỡ lỗi chưa tick \"Luôn cho phép từ máy tính này\", máy sẽ hỏi uỷ quyền lại (máy không màn hình sẽ mất kết nối). Tiếp tục?", noRoot));
+        if (ask.Count > 0 && !Ui.Confirm("USB → WiFi / LAN", string.Join("\n\n", ask), "Chuyển WiFi", noRoot > 0)) return;
+        Batch("tcpip", ids, null, "USB → WiFi / LAN", true);
     }
 
     void ToUsb(List<string> ids)
     {
         if (ids.Count == 0) return;
-        // máy chỉ có WiFi (không cắm cáp) sẽ mất kết nối cho tới khi cắm USB
-        int wifiOnly = ids.Count(id => manager.Get(id)?.HasUsb != true);
-        if (wifiOnly > 0 && !Ui.Confirm("WiFi → USB", T("{0} máy chưa cắm cáp USB sẽ mất kết nối cho tới khi cắm cáp. Tiếp tục?", wifiOnly), "Chuyển về USB", true)) return;
-        Batch("tousb", ids, null, "WiFi → USB", true);
+        // máy chưa cắm cáp: giữ kết nối mạng, tự đổi sang USB khi cắm cáp (không để máy nào biến mất)
+        int noCable = ids.Count(id => manager.Get(id)?.HasUsb != true);
+        var ask = new List<string>();
+        if (ids.Count > 1) ask.Add(T("Chuyển {0} máy về kết nối USB?", ids.Count));
+        if (noCable > 0) ask.Add(T("{0} máy chưa cắm cáp USB: vẫn giữ kết nối mạng, sẽ tự chuyển sang USB ngay khi cắm cáp.", noCable));
+        if (ask.Count > 0 && !Ui.Confirm("WiFi / LAN → USB", string.Join("\n\n", ask), "Chuyển về USB")) return;
+        Batch("tousb", ids, null, "WiFi / LAN → USB", true);
     }
 
     /// <summary>

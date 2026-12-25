@@ -110,7 +110,7 @@ public partial class PhoneTile : UserControl
         var d = Device;
         var fb = d?.Frames;
         if (fb == null || !PhoneDevice.Live) return false;
-        bool resized = false;
+        bool resized = false, busy = false;
         bool took = fb.TryTake((px, w, h) =>
         {
             if (bmp == null || bmp.PixelWidth != w || bmp.PixelHeight != h)
@@ -119,11 +119,35 @@ public partial class PhoneTile : UserControl
                 Img.Source = bmp;
                 resized = true;
             }
-            bmp.WritePixels(new Int32Rect(0, 0, w, h), px, w * 4, 0);
+            busy = !CopyFrame(bmp, px);
         });
+        if (busy) { fb.MarkDirty(); took = false; } // WPF còn đang vẽ khung trước của ô này: để nhịp sau
         if (resized) FitScreen();
         if (bmp != null && !d!.HasFrame) d.HasFrame = true;
         return took;
+    }
+
+    /// <summary>
+    /// Chép khung BGRA vào ảnh, KHÔNG chờ: luồng vẽ của WPF còn đang dùng ảnh thì trả về false. (WritePixels chờ tới khi luồng vẽ
+    /// xong — card đồ hoạ bận là chuột/phím đứng theo; nhật ký ui-stalls ghi "chép khung hình" có lần gần 1 giây.)
+    /// </summary>
+    internal static unsafe bool CopyFrame(WriteableBitmap b, byte[] px)
+    {
+        if (!b.TryLock(new Duration(TimeSpan.Zero))) return false;
+        try
+        {
+            int w = b.PixelWidth, h = b.PixelHeight, row = w * 4, stride = b.BackBufferStride;
+            if (px.Length < (long)row * h) return true;
+            fixed (byte* src = px)
+            {
+                var dst = (byte*)b.BackBuffer;
+                if (stride == row) Buffer.MemoryCopy(src, dst, (long)stride * h, (long)row * h);
+                else for (int y = 0; y < h; y++) Buffer.MemoryCopy(src + (long)y * row, dst + (long)y * stride, stride, row);
+            }
+            b.AddDirtyRect(new Int32Rect(0, 0, w, h));
+        }
+        finally { b.Unlock(); }
+        return true;
     }
 
     /// <summary>Toạ độ chuẩn hoá 0..1 trên màn hình điện thoại (ảnh phủ kín khung màn hình).</summary>

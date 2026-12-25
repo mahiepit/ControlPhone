@@ -24,6 +24,7 @@ public sealed class DeviceManager : IDisposable
     readonly Dictionary<string, string> probeErrors = [];
     readonly SemaphoreSlim probeLimiter = new(8), infoLimiter = new(8);
     SemaphoreSlim startLimiter;
+    const int SlotMs = 8000; // máy bình thường xong trong 1–3 giây; lâu hơn thì không giữ chỗ của máy khác nữa (xem Slot)
     IReadOnlyList<AdbDevice> lastTrack = [];
     DispatcherTimer? infoTimer, wifiTimer;
     bool stopping;
@@ -271,6 +272,118 @@ public sealed class DeviceManager : IDisposable
         });
         return (true, (ip != "" ? I18n.T("Đã bật ADB qua mạng: {0}:{1}", ip, port) : I18n.T("Đã bật ADB qua mạng (cổng {0}) — máy chưa có IP", port))
             + " · " + I18n.T(d.Root ? "giữ sau khi khởi động lại" : "mất khi máy khởi động lại"));
+    }
+
+    // ---------- chuyển USB ↔ WiFi / LAN ----------
+    /// <summary>Đặt đường kết nối riêng cho máy và đổi sang ngay nếu đường đó đang có (gọi trên luồng giao diện).</summary>
+    public void SetPreferredTransport(PhoneDevice d, string type)
+    {
+        Store.Meta(d.Id).Prefer = type;
+        Store.Save();
+        ChooseTransport(d);
+        Changed(d);
+    }
+
+    /// <summary>
+    /// USB → WiFi / LAN: bật adb qua mạng (nếu máy chưa bật), nối qua IP của máy rồi CHUYỂN HẲN sang đường mạng, kể cả khi cáp USB
+    /// vẫn cắm (trước đây còn cáp là máy ở lại USB vì cài đặt chung ưu tiên USB). Không nối được thì giữ nguyên USB.
+    /// </summary>
+    public async Task<(bool Ok, string Msg)> SwitchToWifiAsync(PhoneDevice d, string addr)
+    {
+        // Transports chỉ được đọc trên luồng giao diện (luồng nền đọc đúng lúc adb báo máy đổi là lỗi)
+        string? NetAddr() => d.Transports.FirstOrDefault(t => t.Value == "wifi").Key;
+        int seq = 0;
+        var net = await ui.InvokeAsync(() => { seq = ++d.SwitchSeq; var a = NetAddr(); if (a != null) { RememberWifi(d.Id, a); SetPreferredTransport(d, "wifi"); } return a; });
+        if (net != null) return (true, I18n.T("Đã chuyển sang WiFi / LAN: {0}", net));
+        bool Replaced() => Volatile.Read(ref d.SwitchSeq) != seq;
+
+        var st = await AdbClient.ShellAsync(addr, "echo \"P=$(getprop service.adb.tcp.port)/$(getprop persist.adb.tcp.port)\"; ip -o -f inet addr show scope global 2>/dev/null | awk '{print \"IF=\" $2 \" \" $4}'", 10000);
+        // chỉ mạng dây (eth) hoặc WiFi (wlan) — xem PrepareLanAsync
+        var ip = Regex.Matches(st, @"IF=(\S+) (\d+\.\d+\.\d+\.\d+)").Select(m => (If: m.Groups[1].Value, Ip: m.Groups[2].Value))
+            .Where(x => x.If.StartsWith("eth") || x.If.StartsWith("wlan")).OrderBy(x => x.If.StartsWith("eth") ? 0 : 1).Select(x => x.Ip).FirstOrDefault() ?? "";
+        if (ip == "") return (false, "Máy chưa kết nối WiFi / mạng LAN");
+        var port = Regex.Match(st, @"P=(\d*)/(\d*)");
+        bool listening = port.Groups[1].Value == "5555" || (port.Groups[1].Value == "" && port.Groups[2].Value == "5555");
+        var target = ip + ":5555";
+        // máy root: khoá phải có trong adb_keys trước, nếu không sẽ bị hỏi uỷ quyền lại khi nối qua mạng
+        if (d.Root)
+        {
+            var k = await AdbClient.PersistAdbKeyAsync(addr);
+            if (!k.Ok) return (false, "Chưa chuyển WiFi (tránh mất uỷ quyền): " + k.Msg);
+        }
+        if (Replaced()) return (false, SwitchReplaced);
+        // adb tcpip khởi động lại adbd (USB rớt vài giây) → chỉ làm khi máy chưa mở cổng
+        if (!listening)
+        {
+            await AdbClient.RunAsync([.. AdbClient.Sel(addr), "tcpip", "5555"], 15000);
+            await Task.Delay(2500);
+        }
+        (int Code, string Out) r = (1, "");
+        bool ok = false;
+        for (int i = 0; i < 4 && !ok; i++)
+        {
+            if (i > 0) await Task.Delay(1500);
+            if (Replaced()) return (false, SwitchReplaced);
+            r = await AdbClient.RunAsync(["connect", target], 10000);
+            ok = r.Out.Contains("connected to");
+        }
+        if (!ok)
+        {
+            var msg = r.Out;
+            if (Regex.IsMatch(msg, "refused|10061")) msg += "\n→ ROM của máy này chặn ADB qua TCP (hay gặp ở Samsung Android 11+). Hãy bật \"Gỡ lỗi không dây\" trong Tuỳ chọn nhà phát triển rồi dùng \"Ghép nối mã\".";
+            return (false, msg);
+        }
+        bool drop = false;
+        await ui.InvokeAsync(() =>
+        {
+            if (Replaced()) { drop = Store.Meta(d.Id).Prefer == "usb"; return; } // đổi ý sang USB trong lúc đang nối
+            RememberWifi(d.Id, target); SetPreferredTransport(d, "wifi");
+        });
+        if (drop)
+        {
+            await AdbClient.RunAsync(["disconnect", target], 8000);
+            await ui.InvokeAsync(() => { var m = Store.Meta(d.Id); if (m.Prefer == "usb" && m.Wifi == target) { m.Wifi = null; Store.Save(); } });
+        }
+        // "connected" mới là nối được cổng: chờ máy được nhận và luồng thật sự đổi sang đường mạng rồi mới báo xong
+        for (int i = 0; i < 30; i++)
+        {
+            if (Replaced()) return (false, SwitchReplaced);
+            if (await ui.InvokeAsync(() => d.Transport == "wifi")) return (true, I18n.T("Đã chuyển sang WiFi / LAN: {0}", target));
+            await Task.Delay(500);
+        }
+        return (false, I18n.T("Đã nối {0} nhưng máy chưa sẵn sàng qua mạng — sẽ tự chuyển khi nhận được", target));
+    }
+
+    const string SwitchReplaced = "Đã bỏ qua: máy này vừa nhận lệnh đổi kết nối khác";
+
+    /// <summary>
+    /// WiFi / LAN → USB. Đang cắm cáp: đổi sang USB trước rồi mới ngắt mạng (không lúc nào mất điều khiển). Chưa cắm cáp: GIỮ kết nối
+    /// mạng, tự đổi sang USB ngay khi cắm cáp — trước đây ngắt luôn nên máy biến mất. KHÔNG khởi động lại adbd (máy chưa "Luôn cho
+    /// phép" sẽ hỏi lại).
+    /// </summary>
+    public async Task<(bool Ok, string Msg)> SwitchToUsbAsync(PhoneDevice d, string addr)
+    {
+        int seq = 0;
+        var (usb, nets) = await ui.InvokeAsync(() =>
+        {
+            seq = ++d.SwitchSeq;
+            SetPreferredTransport(d, "usb");
+            return (d.Transports.FirstOrDefault(t => t.Value == "usb").Key, d.Transports.Where(t => t.Value == "wifi").Select(t => t.Key).ToList());
+        });
+        if (usb == null) return (false, "Chưa cắm cáp USB: vẫn giữ kết nối mạng, sẽ tự chuyển sang USB ngay khi cắm cáp");
+        bool Replaced() => Volatile.Read(ref d.SwitchSeq) != seq;
+        await ui.InvokeAsync(() => { if (!Replaced()) { Store.Meta(d.Id).Wifi = null; Store.Save(); } }); // không tự nối lại qua mạng nữa
+        if (nets.Count == 0) return (true, "Đang dùng USB");
+        string wl = "";
+        try { wl = await AdbClient.ShellAsync(usb, "settings get global adb_wifi_enabled 2>/dev/null", 8000); } catch { }
+        if (Replaced()) return (false, SwitchReplaced); // vừa bấm chuyển sang WiFi: đừng ngắt đường mạng đang được chọn
+        if (wl.Trim() == "1") { try { await AdbClient.ShellAsync(usb, "settings put global adb_wifi_enabled 0", 8000); } catch { } }
+        foreach (var s in nets)
+        {
+            if (Replaced()) return (false, SwitchReplaced);
+            await AdbClient.RunAsync(["disconnect", s.Split("@t")[0]], 8000);
+        }
+        return (true, "Đã chuyển về USB");
     }
 
     // ---------- recovery (TWRP...) ----------
@@ -522,10 +635,9 @@ public sealed class DeviceManager : IDisposable
         {
             string text = "";
             Exception? lastErr = null;
-            await probeLimiter.WaitAsync(cts.Token);
-            try
+            // hỏi theo lô (tránh 40–100 máy cùng lúc làm máy bận trả lời quá hạn)
+            using (await Slot.TakeAsync(probeLimiter, SlotMs, cts.Token))
             {
-                // hỏi theo lô (tránh 40–100 máy cùng lúc làm máy bận trả lời quá hạn)
                 for (int i = 0; i < 3 && text == ""; i++)
                 {
                     try
@@ -544,7 +656,6 @@ public sealed class DeviceManager : IDisposable
                 if (!booting && AdbClient.IsWifiSerial(addr))
                     try { text += await AdbClient.ShellAsync(addr, "echo \"USBSN=$(su -c 'cat /config/usb_gadget/*/strings/0x409/serialnumber /sys/class/android_usb/android0/iSerial' 2>/dev/null | head -n1)\"", 10000, cts.Token); } catch { }
             }
-            finally { probeLimiter.Release(); }
             if (serialStates.GetValueOrDefault(addr) != "device") return;
             if (booting) { ShowBooting(addr); return; }
             using var _op = StallWatch.Op("nhận máy (sau khi đọc thông tin)");
@@ -743,6 +854,9 @@ public sealed class DeviceManager : IDisposable
     }
     void RememberWifi(string hwId, string addr)
     {
+        // 1 địa chỉ chỉ thuộc về 1 máy: router cấp lại IP cũ cho máy khác → máy cũ quên địa chỉ đó (nếu không thì tra theo địa chỉ ra
+        // 2 máy, và cứ tự nối lại nhầm máy)
+        foreach (var (k, m) in Store.State.Devices) if (k != hwId && m.Wifi == addr) m.Wifi = null;
         Store.Meta(hwId).Wifi = addr;
         if (!Store.State.WifiHistory.Contains(addr)) Store.State.WifiHistory.Add(addr);
         Store.Save();
@@ -758,7 +872,9 @@ public sealed class DeviceManager : IDisposable
 
     void ChooseTransport(PhoneDevice d)
     {
-        var prefer = Store.Settings.PreferTransport == "wifi" ? "wifi" : "usb";
+        // người dùng đã chọn riêng cho máy này (chuyển USB ↔ WiFi) → theo máy; chưa thì theo cài đặt chung
+        var own = d.Pending ? null : Store.State.Devices.GetValueOrDefault(d.Id)?.Prefer;
+        var prefer = (own ?? Store.Settings.PreferTransport) == "wifi" ? "wifi" : "usb";
         string? best = null;
         foreach (var (addr, type) in d.Transports)
             if (best == null || (type == prefer && d.Transports[best] != prefer)) best = addr;
@@ -772,11 +888,18 @@ public sealed class DeviceManager : IDisposable
         if (best == null) { d.Status = "offline"; d.Error = "Mất kết nối"; return; }
         d.RestartDelayMs = 1000;
         d.StartFails = 0; // kết nối mới (cắm lại / đổi USB↔WiFi): thử lại nhanh từ đầu
+        d.HqFails = 0;    // đang phóng to: luồng nét cũng được thử lại đủ số lần trên đường mới
         EnsureThumb(d);
         if (d.HqRefs > 0) EnsureHq(d);
     }
 
-    public void ReapplyTransportPreference() { foreach (var d in byId.Values.Where(x => !x.Pending).ToList()) { ChooseTransport(d); Changed(d); } }
+    /// <summary>Đổi "ưu tiên kết nối" trong Cài đặt = áp dụng cho mọi máy → bỏ các lựa chọn riêng từng máy trước đó.</summary>
+    public void ReapplyTransportPreference()
+    {
+        foreach (var m in Store.State.Devices.Values) m.Prefer = null;
+        Store.Save();
+        foreach (var d in byId.Values.Where(x => !x.Pending).ToList()) { ChooseTransport(d); Changed(d); }
+    }
 
     // ---------- phiên scrcpy ----------
     /// <summary>Luồng lưới có truyền hình không: không khi tạm dừng xem / bị ẩn, và không khi đang phóng to.</summary>
@@ -848,24 +971,25 @@ public sealed class DeviceManager : IDisposable
         // ô ngoài vùng nhìn / đang tạm dừng toàn bộ: không giải mã (giữ cấu hình, chờ keyframe khi xem lại)
         sess.Packet += (isConfig, isKey, data) =>
         {
+            // phiên cũ chỉ còn giữ điều khiển (PrevThumb) trong lúc phiên này mở: hình của nó không được trộn vào bộ giải mã chung
+            // (trộn P-frame của 2 luồng → hình vỡ tới keyframe kế tiếp, có khi 20 giây)
+            if (d.Thumb != sess) return;
             if (isConfig || (d.Visible && PhoneDevice.Live)) dec.Feed(isConfig, isKey, data);
             else dec.Resume();
         };
         sess.SizeChanged += (w, h) => ui.BeginInvoke(() => { d.VideoW = w; d.VideoH = h; Changed(d); });
         sess.ClipboardReceived += t => ui.BeginInvoke(() => Clipboard?.Invoke(d, t));
-        sess.Ended += reason => ui.BeginInvoke(() => OnThumbEnded(d, sess, reason));
+        // chưa chạy được lần nào mà đã đóng = lỗi khởi động: để tác vụ bên dưới xử lý (nó biết rõ lý do và đếm số lần lỗi). Trước đây
+        // tin "đã đóng" tới trước nên lỗi không bao giờ được đếm / hiện: máy hỏng ROM cứ quay vòng "đang kết nối" mãi
+        sess.Ended += reason => ui.BeginInvoke(() => { if (sess.Started) OnThumbEnded(d, sess, reason); });
         _ = Task.Run(async () =>
         {
             try
             {
                 // giới hạn số máy khởi động cùng lúc, nhưng nhả chỗ ngay khi server đã được chạy trên máy: phần chờ server
                 // mở kết nối (máy vừa reboot có thể chậm tới vài chục giây) không được giữ chỗ của các máy khác
-                var lim = startLimiter;
-                await lim.WaitAsync(cts.Token);
-                int released = 0;
-                void Release() { if (Interlocked.Exchange(ref released, 1) == 0) lim.Release(); }
-                try { if (!sess.Closed) await sess.StartAsync(cts.Token, Release); }
-                finally { Release(); }
+                using (var slot = await Slot.TakeAsync(startLimiter, SlotMs, cts.Token))
+                    if (!sess.Closed) await sess.StartAsync(cts.Token, slot.Release);
                 await ui.InvokeAsync(() =>
                 {
                     if (d.Thumb != sess) return;
@@ -879,23 +1003,29 @@ public sealed class DeviceManager : IDisposable
                 // mặc định tắt màn hình thật của điện thoại (vẫn truyền hình về máy tính); thoát app màn hình tự bật lại
                 if (Store.Settings.ScreenOffOnConnect) { await Task.Delay(600); sess.Send(ControlMessages.DisplayPower(false)); }
             }
-            catch (OperationCanceledException) { sess.Dispose(); }
+            catch (OperationCanceledException) when (cts.IsCancellationRequested) { sess.Dispose(); } // thoát app
+            catch (ObjectDisposedException) when (sess.Disposed) { } // tự mình đóng khi nó đang mở (đổi chế độ / đổi đường kết nối): không phải lỗi
             catch (Exception e)
             {
                 ScrcpySession.ForgetPushed(sess.Addr); // lần thử lại sẽ kiểm tra/push lại server
+                bool current = false;
                 await ui.InvokeAsync(() =>
                 {
                     if (d.Thumb != sess) return;
-                    if (LearnFromFailure(d, sess, e.Message)) { d.RestartDelayMs = 300; return; } // thử lại ngay với cấu hình an toàn hơn
-                    d.Error = e.Message;
-                    d.StartFails++;
-                    d.LastStartError = e.Message;
-                    // lỗi lặp lại: giữ báo lỗi trên ô và thử thưa dần — 5, 10, 15… tối đa 30 giây (máy vừa khởi động lại thường
-                    // chỉ cần thêm vài giây; trước đây chờ hẳn 1 phút sau 3 lần lỗi nên máy reboot xong rất lâu mới điều khiển được)
-                    if (d.StartFails >= 3) d.RestartDelayMs = Math.Min(5000 * (d.StartFails - 2), 30000);
-                    Changed(d);
+                    current = true;
+                    if (LearnFromFailure(d, sess, e.Message)) d.RestartDelayMs = 300; // thử lại ngay với cấu hình an toàn hơn
+                    else
+                    {
+                        d.Error = e.Message;
+                        d.StartFails++;
+                        d.LastStartError = e.Message;
+                        // lỗi lặp lại: giữ báo lỗi trên ô và thử thưa dần — 5, 10, 15… tối đa 30 giây (máy vừa khởi động lại thường
+                        // chỉ cần thêm vài giây; trước đây chờ hẳn 1 phút sau 3 lần lỗi nên máy reboot xong rất lâu mới điều khiển được)
+                        if (d.StartFails >= 3) d.RestartDelayMs = Math.Min(5000 * (d.StartFails - 2), 30000);
+                    }
+                    OnThumbEnded(d, sess, e.Message); // hẹn thử lại
                 });
-                WriteStartLog(d, sess, e.Message);
+                if (current) WriteStartLog(d, sess, e.Message); // máy vừa bị rút / đã có phiên khác: không phải lỗi khởi động
                 sess.Dispose();
             }
         });
@@ -991,6 +1121,30 @@ public sealed class DeviceManager : IDisposable
         d.BoostOffCts?.Cancel();
         d.ThumbDecoder?.Output.MarkDirty(); // ô quay về luồng lưới: vẽ ngay khung gần nhất
         b.Dispose();
+        // rê chuột qua cả trăm máy: mỗi máy từng giữ mãi một bộ giải mã riêng → trả bộ nhớ lại ngay
+        var dec = d.BoostDecoder;
+        d.BoostDecoder = null;
+        dec?.Dispose();
+    }
+
+    // Máy vừa đóng phóng to: giữ bộ giải mã nét của vài máy gần nhất (mở lại là có ngay hình cũ), máy cũ hơn thì trả bộ nhớ.
+    // Trước đây giữ mãi cho MỌI máy từng phóng to: càng xem nhiều máy app càng ngốn RAM.
+    const int KeepHqDecoders = 3;
+    readonly List<PhoneDevice> hqRecent = [];
+
+    void TrimHqDecoders(PhoneDevice justClosed)
+    {
+        hqRecent.Remove(justClosed);
+        hqRecent.Add(justClosed);
+        for (int i = 0; i < hqRecent.Count && hqRecent.Count > KeepHqDecoders;)
+        {
+            var o = hqRecent[i];
+            if (o.HqRefs > 0) { i++; continue; } // đang phóng to lại
+            hqRecent.RemoveAt(i);
+            var dec = o.HqDecoder;
+            o.HqDecoder = null;
+            dec?.Dispose();
+        }
     }
 
     void OnThumbEnded(PhoneDevice d, ScrcpySession sess, string reason)
@@ -1028,7 +1182,7 @@ public sealed class DeviceManager : IDisposable
         }
         var dec = d.HqDecoder;
         dec.Resume();
-        sess.Packet += dec.Feed;
+        sess.Packet += (isConfig, isKey, data) => { if (d.Hq == sess) dec.Feed(isConfig, isKey, data); };
         sess.ClipboardReceived += t => ui.BeginInvoke(() => Clipboard?.Invoke(d, t));
         sess.Ended += reason => ui.BeginInvoke(() =>
         {
@@ -1041,6 +1195,7 @@ public sealed class DeviceManager : IDisposable
         _ = Task.Run(async () =>
         {
             try { await sess.StartAsync(cts.Token); _ = ui.BeginInvoke(() => d.HqFails = 0); }
+            catch (ObjectDisposedException) when (sess.Disposed) { } // đóng phóng to trước khi luồng nét kịp mở: không phải lỗi
             catch (Exception e)
             {
                 _ = ui.BeginInvoke(() =>
@@ -1062,6 +1217,20 @@ public sealed class DeviceManager : IDisposable
         var t = d.Thumb;
         if (t != null && t.Options.Video == ThumbWantsVideo(d)) return;
         d.RestartCts?.Cancel();
+        // mở rồi đóng phóng to thật nhanh (bấm qua lần lượt nhiều máy): phiên cũ vẫn đang chạy và đúng chế độ cần → dùng lại luôn, khỏi
+        // khởi động thêm một scrcpy-server trên điện thoại
+        if (d.PrevThumb is { Running: true } prev && prev.Options.Video == ThumbWantsVideo(d))
+        {
+            d.PrevThumb = null;
+            d.Thumb = prev;
+            t?.Dispose();
+            d.Status = "online"; d.Error = "";
+            d.ThumbDecoder?.Resume();
+            prev.RequestKeyFrame();
+            StartWatch(d);
+            Changed(d);
+            return;
+        }
         d.Thumb = null; // gỡ trước khi dừng để trình xử lý "đóng phiên" không tự kết nối lại
         // KHÔNG làm gián đoạn điều khiển: phiên cũ vẫn nhận chạm/phím cho tới khi phiên mới chạy xong mới đóng
         // (trước đây đóng ngay → khoảng ~1 giây không có phiên điều khiển nào, thao tác bị mất)
@@ -1123,7 +1292,7 @@ public sealed class DeviceManager : IDisposable
     {
         d.HqRefs = Math.Max(0, d.HqRefs - 1);
         if (d.HqRefs == 0 && d.Hq != null) { var h = d.Hq; d.Hq = null; h.Dispose(); }
-        if (d.HqRefs == 0) SyncThumbMode(d); // đóng màn hình lớn → ô lưới có hình lại
+        if (d.HqRefs == 0) { TrimHqDecoders(d); SyncThumbMode(d); } // đóng màn hình lớn → ô lưới có hình lại
         Changed(d);
     }
 
@@ -1155,7 +1324,13 @@ public sealed class DeviceManager : IDisposable
 
     public void RemoveOffline()
     {
-        foreach (var d in byId.Values.Where(x => x.ActiveAddr == null && !x.Pending).ToList()) Remove(d);
+        foreach (var d in byId.Values.Where(x => x.ActiveAddr == null && !x.Pending).ToList())
+        {
+            StopSessions(d);
+            hqRecent.Remove(d);
+            Remove(d);
+            d.DisposeDecoders();
+        }
     }
 
     // ---------- theo dõi "lỡ keyframe" (đóng phóng to, cuộn tới, bỏ tạm dừng) ----------
@@ -1216,18 +1391,16 @@ public sealed class DeviceManager : IDisposable
         {
             try
             {
-                await infoLimiter.WaitAsync(cts.Token);
                 string o;
-                try
-                {
+                using (await Slot.TakeAsync(infoLimiter, 3000, cts.Token))
                     o = await AdbClient.ShellAsync(addr, "dumpsys battery | grep -E '^  (level|AC powered|USB powered|Wireless powered|temperature):'; ip -f inet addr show wlan0 2>/dev/null | grep -m1 inet; dumpsys power | grep -m1 -E 'mWakefulness='", 10000, cts.Token);
-                }
-                finally { infoLimiter.Release(); }
                 string? M(string re) { var m = Regex.Match(o, re); return m.Success ? m.Groups[1].Value : null; }
                 var level = M(@"level:\s*(\d+)"); var temp = M(@"temperature:\s*(-?\d+)"); var wake = M(@"mWakefulness=(\w+)");
                 await ui.InvokeAsync(() =>
                 {
                     using var _op = StallWatch.Op("cập nhật pin / IP");
+                    var before = (d.Battery, d.Charging, d.Ip, d.ScreenOn);
+                    var tempBefore = d.Temp;
                     d.Battery = level != null ? int.Parse(level) : null;
                     d.Temp = temp != null && int.Parse(temp) > 0 ? int.Parse(temp) / 10.0 : null;
                     d.Charging = Regex.IsMatch(o, @"(AC|USB|Wireless) powered:\s*true");
@@ -1235,7 +1408,10 @@ public sealed class DeviceManager : IDisposable
                     // IP đổi (DHCP): cập nhật địa chỉ xwdb đã nhớ
                     if (d.Ip != "" && Store.State.Devices.TryGetValue(d.Id, out var mx) && mx.Xwdb != null && mx.Xwdb != d.Ip + ":15555") { mx.Xwdb = d.Ip + ":15555"; Store.Save(); }
                     d.ScreenOn = wake != null ? wake == "Awake" : null;
-                    Changed(d);
+                    // hỏi mỗi 20 giây/máy nhưng thường không có gì đổi: 100 máy × vẽ lại cả ô + dựng lại danh sách là việc thừa trên
+                    // luồng giao diện → chỉ báo khi thật sự đổi
+                    if (before != (d.Battery, d.Charging, d.Ip, d.ScreenOn)) Changed(d);
+                    else if (tempBefore != d.Temp) d.TempChanged();
                 });
             }
             catch { }
@@ -1246,31 +1422,71 @@ public sealed class DeviceManager : IDisposable
     // ---------- WiFi ----------
     async Task AutoReconnectWifiAsync()
     {
-        if (!Store.Settings.AutoReconnectWifi || stopping || SingleAddr != null) return;
+        // hàm này được gọi mỗi 20 giây; nhiều máy đã tắt thì một lượt có thể lâu hơn thế → không chạy chồng lượt mới lên lượt cũ
+        // (trước đây lượt mới thử lại đúng những địa chỉ lượt cũ còn đang chờ, tiến trình adb.exe dồn lại)
+        if (!Store.Settings.AutoReconnectWifi || stopping || SingleAddr != null || wifiBusy) return;
+        wifiBusy = true;
+        try { await AutoReconnectWifiCoreAsync(); }
+        catch { /* lượt sau thử lại */ }
+        finally { wifiBusy = false; }
+    }
+
+    bool wifiBusy;
+
+    /// <summary>Cổng TCP có mở không (rẻ: không sinh tiến trình adb.exe).</summary>
+    static async Task<bool> PortOpenAsync(string host, int port, int timeoutMs)
+    {
+        try
+        {
+            using var c = new System.Net.Sockets.TcpClient();
+            using var t = new CancellationTokenSource(timeoutMs);
+            await c.ConnectAsync(host, port, t.Token).ConfigureAwait(false);
+            return true;
+        }
+        catch { return false; }
+    }
+
+    async Task AutoReconnectWifiCoreAsync()
+    {
         var targets = new List<string>();
         long now = Environment.TickCount64;
         foreach (var (id, meta) in Store.State.Devices)
         {
             if (string.IsNullOrEmpty(meta.Wifi) || serialStates.ContainsKey(meta.Wifi)) continue;
-            // chỉ tự nối lại khi máy đang không có kết nối nào (tránh làm phiền khi đã có USB)
-            if (byId.TryGetValue(id, out var d) && d.ActiveAddr != null) continue;
-            // địa chỉ cứ thất bại (máy đã tắt / đổi IP): thử thưa dần tới 10 phút/lần thay vì mỗi 20 giây
+            // chỉ tự nối lại khi máy đang không có kết nối nào (tránh làm phiền khi đã có USB) — trừ máy người dùng đã chọn dùng WiFi:
+            // rớt mạng thì tạm về USB, có mạng lại là quay về WiFi
+            if (byId.TryGetValue(id, out var d) && d.ActiveAddr != null && !(meta.Prefer == "wifi" && !d.HasWifi)) continue;
+            // địa chỉ cứ thất bại (máy đã tắt / đổi IP): thử thưa dần tới 2 phút/lần thay vì mỗi 20 giây
             if (wifiBackoff.TryGetValue(meta.Wifi, out var b) && now < b.NextAt) continue;
             targets.Add(meta.Wifi);
         }
         using var lim = new SemaphoreSlim(8);
-        await Task.WhenAll(targets.Select(async t =>
+        using var probe = new SemaphoreSlim(32);
+        await Task.WhenAll(targets.Distinct().Select(async t => // 2 mục cũ có thể cùng nhớ 1 địa chỉ
         {
+            // thử cổng trước: máy đã tắt / rời mạng thì khỏi chạy adb.exe (mỗi lần 1 tiến trình, chờ tới 6 giây)
+            int colon = t.LastIndexOf(':');
+            bool open = true;
+            if (colon > 0 && System.Net.IPAddress.TryParse(t[..colon], out _) && int.TryParse(t[(colon + 1)..], out var port))
+            {
+                await probe.WaitAsync();
+                try { open = await PortOpenAsync(t[..colon], port, 1500); }
+                finally { probe.Release(); }
+            }
             await lim.WaitAsync();
             try
             {
-                var r = await AdbClient.RunAsync(["connect", t], 6000);
-                bool ok = r.Out.Contains("connected to", StringComparison.OrdinalIgnoreCase) && !r.Out.Contains("unable", StringComparison.OrdinalIgnoreCase);
+                bool ok = false;
+                if (open)
+                {
+                    var r = await AdbClient.RunAsync(["connect", t], 6000);
+                    ok = r.Out.Contains("connected to", StringComparison.OrdinalIgnoreCase) && !r.Out.Contains("unable", StringComparison.OrdinalIgnoreCase);
+                }
                 await ui.InvokeAsync(() =>
                 {
                     if (ok) { wifiBackoff.Remove(t); return; }
                     int fails = wifiBackoff.TryGetValue(t, out var old) ? old.Fails + 1 : 1;
-                    wifiBackoff[t] = (fails, Environment.TickCount64 + Math.Min(20_000L << Math.Min(fails, 5), 600_000));
+                    wifiBackoff[t] = (fails, Environment.TickCount64 + Math.Min(20_000L << Math.Min(fails, 3), 120_000));
                 });
             }
             finally { lim.Release(); }

@@ -49,12 +49,19 @@ public partial class MainWindow
             card = BuildTaskCard(task);
             taskCards[task.Id] = card;
             TaskList.Items.Insert(0, card);
-            while (TaskList.Items.Count > 6) { var last = (Border)TaskList.Items[^1]!; TaskList.Items.Remove(last); }
+            while (TaskList.Items.Count > 6)
+            {
+                // nhường chỗ: bỏ thẻ đã xong cũ nhất trước, đang chạy thì cố giữ lại để còn thấy tiến trình
+                var last = TaskList.Items.Cast<Border>().LastOrDefault(b => b.Tag is "done") ?? (Border)TaskList.Items[^1]!;
+                TaskList.Items.Remove(last);
+                if (last.Tag is "done") foreach (var k in taskCards.Where(x => x.Value == last).Select(x => x.Key).ToList()) taskCards.Remove(k);
+            }
         }
         UpdateTaskCard(card, task);
         if (task.Finished && card.Tag is not "done")
         {
             card.Tag = "done";
+            if (!TaskList.Items.Contains(card)) taskCards.Remove(task.Id); // thẻ đã bị đẩy ra khỏi bảng: không giữ lại (kèm kết quả) mãi
             if (task.OpenResults) ShowTaskResults(task);
             if (task.Op == "screenshot" && task.OkCount > 0) Ui.Toast(T("Đã lưu {0} ảnh chụp", task.OkCount), "ok");
             if (task.Fail == 0)

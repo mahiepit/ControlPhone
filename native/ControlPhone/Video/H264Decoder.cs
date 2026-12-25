@@ -78,7 +78,17 @@ public sealed unsafe class H264Decoder : IDisposable
     /// <summary>Gọi khi bắt đầu nhận lại luồng (bỏ khung tới keyframe kế tiếp).</summary>
     public void Resume() => waitKey = true;
 
+    // Bộ giải mã FFmpeg không chịu được 2 luồng gọi cùng lúc (sập cả app, không bắt được lỗi). Có 2 lúc dễ đụng nhau: phiên cũ
+    // chưa dừng hẳn thì phiên mới đã gửi hình, và giải phóng bộ giải mã khi luồng đọc video còn đang chạy.
+    readonly object feedGate = new();
+    bool disposed;
+
     public void Feed(bool isConfig, bool isKey, byte[] data)
+    {
+        lock (feedGate) { if (!disposed) FeedCore(isConfig, isKey, data); }
+    }
+
+    void FeedCore(bool isConfig, bool isKey, byte[] data)
     {
         if (isConfig) { config = data; waitKey = true; return; }
         if (waitKey && !isKey) return;
@@ -158,10 +168,16 @@ public sealed unsafe class H264Decoder : IDisposable
         Output.EndWrite();
     }
 
+    /// <summary>Trả lại bộ nhớ FFmpeg (gọi được nhiều lần, kể cả khi luồng đọc video còn đang chạy).</summary>
     public void Dispose()
     {
-        fixed (void** p = &frame) Ffmpeg.av_frame_free(p);
-        fixed (void** p = &pkt) Ffmpeg.av_packet_free(p);
-        fixed (void** p = &ctx) Ffmpeg.avcodec_free_context(p);
+        lock (feedGate)
+        {
+            if (disposed) return;
+            disposed = true;
+            fixed (void** p = &frame) Ffmpeg.av_frame_free(p);
+            fixed (void** p = &pkt) Ffmpeg.av_packet_free(p);
+            fixed (void** p = &ctx) Ffmpeg.avcodec_free_context(p);
+        }
     }
 }

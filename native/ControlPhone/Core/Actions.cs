@@ -61,8 +61,18 @@ public sealed class Actions
         },
         ["install"] = async (d, a, p) =>
         {
-            var r = await AdbClient.RunAsync([.. AdbClient.Sel(a), "install", "-r", "-d", S(p, "file")], 10 * 60 * 1000);
-            return (r.Out.Contains("Success"), string.Join(" ", r.Out.Split('\n').TakeLast(2)).Trim());
+            // .apks / .xapk / .apkm (nhiều phần): đã giải nén một lần trước khi chạy hàng loạt — xem ApkBundle
+            var b = p.TryGetValue("bundle", out var v) ? v as ApkBundle : null;
+            List<string> args = b is { Apks.Count: > 1 } ? ["install-multiple", "-r", "-d", .. b.Apks] : ["install", "-r", "-d", b?.Apks[0] ?? S(p, "file")];
+            var r = await AdbClient.RunAsync([.. AdbClient.Sel(a), .. args], 10 * 60 * 1000);
+            var msg = string.Join(" ", r.Out.Split('\n').TakeLast(2)).Trim();
+            if (!r.Out.Contains("Success")) return (false, msg);
+            foreach (var (local, remote) in b?.Obbs ?? [])
+            {
+                var o = await AdbClient.RunAsync([.. AdbClient.Sel(a), "push", local, remote], 20 * 60 * 1000);
+                if (o.Code != 0) return (false, I18n.T("Đã cài ứng dụng nhưng không chép được dữ liệu OBB: {0}", o.Out));
+            }
+            return (true, msg);
         },
         ["uninstall"] = async (d, a, p) => { var o = await AdbClient.ShellAsync(a, $"pm uninstall {AdbClient.ShellQuote(S(p, "pkg"))} 2>&1", 60000); return (o.Contains("Success"), o.Trim()); },
         ["push"] = async (d, a, p) =>
@@ -95,60 +105,11 @@ public sealed class Actions
             await File.WriteAllBytesAsync(file, png);
             return (true, file);
         },
-        // USB → WiFi: bật adb tcpip 5555 rồi kết nối qua IP wlan0
-        ["tcpip"] = async (d, a, p) =>
-        {
-            var ip = d.Ip;
-            if (ip == "")
-            {
-                var o = await AdbClient.ShellAsync(a, "ip -f inet addr show wlan0 | grep -m1 inet", 8000);
-                var m = Regex.Match(o, @"inet\s+(\d+\.\d+\.\d+\.\d+)");
-                ip = m.Success ? m.Groups[1].Value : "";
-            }
-            if (ip == "") return (false, "Máy chưa kết nối WiFi");
-            var target = ip + ":5555";
-            if (d.Transports.ContainsKey(target)) return (true, "đã có kết nối WiFi " + target);
-            if (d.Transport == "usb")
-            {
-                // adb tcpip khởi động lại adbd: máy root phải có khoá trong adb_keys trước, nếu không sẽ bị hỏi uỷ quyền lại
-                if (d.Root)
-                {
-                    var k = await AdbClient.PersistAdbKeyAsync(a);
-                    if (!k.Ok) return (false, "Chưa chuyển WiFi (tránh mất uỷ quyền): " + k.Msg);
-                }
-                await AdbClient.RunAsync([.. AdbClient.Sel(a), "tcpip", "5555"], 15000);
-                await Task.Delay(2500);
-            }
-            (int Code, string Out) r = (1, "");
-            for (int i = 0; i < 4; i++)
-            {
-                r = await AdbClient.RunAsync(["connect", target], 10000);
-                if (r.Out.Contains("connected to")) break;
-                await Task.Delay(1500);
-            }
-            bool ok = r.Out.Contains("connected to");
-            if (ok) ui.Invoke(() => { Store.Meta(d.Id).Wifi = target; if (!Store.State.WifiHistory.Contains(target)) Store.State.WifiHistory.Add(target); Store.Save(); });
-            var msg = r.Out;
-            if (!ok && Regex.IsMatch(msg, "refused|10061")) msg += "\n→ ROM của máy này chặn ADB qua TCP (hay gặp ở Samsung Android 11+). Hãy bật \"Gỡ lỗi không dây\" trong Tuỳ chọn nhà phát triển rồi dùng \"Ghép nối mã\".";
-            return (ok, msg);
-        },
+        // chuyển đường kết nối (đổi hẳn sang đường kia, nhớ lựa chọn cho từng máy)
+        ["tcpip"] = (d, a, p) => manager.SwitchToWifiAsync(d, a),
+        ["tousb"] = (d, a, p) => manager.SwitchToUsbAsync(d, a),
         // OTG/LAN: bật adb qua mạng trên máy đang cắm USB (trước khi chuyển box sang OTG), không mở thêm đường WiFi
         ["lanprep"] = (d, a, p) => manager.PrepareLanAsync(d, a),
-        // WiFi → USB: ngắt kết nối WiFi, không tự nối lại nữa. KHÔNG khởi động lại adbd (máy chưa "Luôn cho phép" sẽ hỏi lại).
-        ["tousb"] = async (d, a, p) =>
-        {
-            var wifi = d.Transports.Where(t => t.Value == "wifi").Select(t => t.Key).ToList();
-            var usb = d.Transports.FirstOrDefault(t => t.Value == "usb").Key;
-            var meta = Store.Meta(d.Id);
-            if (wifi.Count == 0 && string.IsNullOrEmpty(meta.Wifi)) return (true, "Đang dùng USB");
-            ui.Invoke(() => { meta.Wifi = null; Store.Save(); });
-            var serial = usb ?? a;
-            string wl = "";
-            try { wl = await AdbClient.ShellAsync(serial, "settings get global adb_wifi_enabled 2>/dev/null", 8000); } catch { }
-            if (wl.Trim() == "1") { try { await AdbClient.ShellAsync(serial, "settings put global adb_wifi_enabled 0", 8000); } catch { } }
-            foreach (var s in wifi) await AdbClient.RunAsync(["disconnect", s.Split("@t")[0]], 8000);
-            return (true, usb != null ? "Đã chuyển về USB" : "Đã ngắt WiFi ADB — cắm cáp USB để dùng tiếp");
-        },
         // ROOT: bật ADB qua WiFi cố định cổng 5555 (giữ cả sau khi khởi động lại)
         ["rootadbwifi"] = async (d, a, p) =>
         {
@@ -220,7 +181,8 @@ public sealed class Actions
             {
                 await lim.WaitAsync();
                 (bool Ok, string Msg) r;
-                try { r = await fn(d, d.ActiveAddr!, p); }
+                // chờ tới lượt có thể lâu (cài APK lên 100 máy): máy rớt kết nối trong lúc đó thì báo rõ
+                try { r = d.ActiveAddr is { } addr ? await fn(d, addr, p) : (false, "Máy đã mất kết nối"); }
                 catch (Exception e) { r = (false, e.Message); }
                 finally { lim.Release(); }
                 _ = ui.BeginInvoke(() =>

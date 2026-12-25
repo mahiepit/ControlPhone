@@ -51,6 +51,11 @@ public sealed class ScrcpySession : IDisposable
     public string DeviceName { get; private set; } = "";
     public bool Running { get; private set; }
     public bool Closed { get; private set; }
+    /// <summary>Đã từng chạy được (kết nối xong). Chưa từng chạy mà đóng = lỗi khởi động, do <see cref="StartAsync"/> báo.</summary>
+    public bool Started => started;
+    volatile bool started;
+    /// <summary>Do app tự đóng (không phải máy / server tự ngắt).</summary>
+    public bool Disposed => disposed;
     public long BytesReceived, PacketsReceived, KeepAlives;
     /// <summary>Mốc thời gian (µs, tính từ khung đầu tiên) của gói video vừa nhận — để đo độ trễ / giật của luồng.</summary>
     public long LastPtsUs;
@@ -97,7 +102,7 @@ public sealed class ScrcpySession : IDisposable
         }
         catch { /* bỏ qua */ }
         if (size == ServerSize) return;
-        var r = await AdbClient.RunAsync([.. AdbClient.Sel(a), "push", ServerLocal, ServerRemote], 120000);
+        var r = await AdbClient.RunAsync([.. AdbClient.Sel(a), "push", ServerLocal, ServerRemote], 60000);
         if (r.Code != 0) { Pushes.TryRemove(a, out _); throw new IOException("Không push được scrcpy-server: " + r.Out); }
     }));
 
@@ -199,6 +204,19 @@ public sealed class ScrcpySession : IDisposable
     /// <param name="onLaunched">gọi ngay khi server đã được chạy trên máy (trước khi chờ server mở kết nối)</param>
     public async Task StartAsync(CancellationToken ct = default, Action? onLaunched = null)
     {
+        try { await StartCoreAsync(ct, onLaunched).ConfigureAwait(false); }
+        catch (Exception e)
+        {
+            // phiên có thể đã bị đóng TRƯỚC khi các kết nối này kịp mở (phóng to rồi đóng ngay, đổi USB↔WiFi…): Close() không thấy
+            // chúng nên phải đóng ở đây, không thì scrcpy-server cứ chạy tiếp trên điện thoại
+            CloseSockets();
+            if (disposed && e is not OperationCanceledException) throw new ObjectDisposedException("session"); // tự mình đóng, không phải lỗi của máy
+            throw;
+        }
+    }
+
+    async Task StartCoreAsync(CancellationToken ct, Action? onLaunched)
+    {
         await EnsureServerPushedAsync(Addr).ConfigureAwait(false);
         if (Closed) throw new ObjectDisposedException("session");
         var scid = Random.Shared.Next(0, int.MaxValue).ToString("x8");
@@ -215,21 +233,29 @@ public sealed class ScrcpySession : IDisposable
         // adb server dùng chung có lúc rất chậm (nhiều chương trình cùng dùng) → chờ tới 30 giây thay vì báo lỗi rồi thử lại
         shellSock = await AdbClient.OpenServiceAsync(Addr, "shell:" + cmd, 30000, ct).ConfigureAwait(false);
         onLaunched?.Invoke();
-        _ = Task.Run(ReadShellLog);
+        _ = ReadShellLogAsync();
 
         var socketName = "localabstract:scrcpy_" + scid;
         // socket đầu tiên: thử lại tới khi server sẵn sàng (byte "dummy" đầu tiên)
+        // tối đa 1 phút: server chạy mà không bao giờ trả lời thì mỗi lượt chờ mất 3 giây, 100 lượt là máy đứng im hơn 5 phút không báo gì
         Socket? first = null;
-        for (int i = 0; i < 100 && !Closed && first == null; i++)
+        long giveUpAt = Environment.TickCount64 + 60_000;
+        for (int i = 0; i < 100 && !Closed && first == null && Environment.TickCount64 < giveUpAt; i++)
         {
             try
             {
                 var s = await AdbClient.OpenServiceAsync(Addr, socketName, 4000, ct).ConfigureAwait(false);
                 var one = new byte[1];
-                s.ReceiveTimeout = 3000;
                 int n = 0;
-                try { n = s.Receive(one); } catch (SocketException) { }
-                if (n == 1) { s.ReceiveTimeout = 0; first = s; break; }
+                // chờ bất đồng bộ (Receive chặn hẳn 1 luồng nền tới 3 giây/máy) — xem ReadShellLogAsync
+                using (var wait = CancellationTokenSource.CreateLinkedTokenSource(ct))
+                {
+                    wait.CancelAfter(3000);
+                    try { n = await s.ReceiveAsync(one.AsMemory(), SocketFlags.None, wait.Token).ConfigureAwait(false); }
+                    catch (SocketException) { }
+                    catch (OperationCanceledException) when (!ct.IsCancellationRequested) { }
+                }
+                if (n == 1) { first = s; break; }
                 s.Dispose();
             }
             catch (Exception) when (!ct.IsCancellationRequested) { /* chưa sẵn sàng */ }
@@ -252,8 +278,7 @@ public sealed class ScrcpySession : IDisposable
             controlSock = first;
             control = new NetworkStream(controlSock, ownsSocket: false);
             await RefreshScreenSizeAsync().ConfigureAwait(false);
-            Running = true;
-            Live[this] = 0;
+            MarkRunning();
             _ = Task.Run(WriterLoop);
             new Thread(ControlLoop) { IsBackground = true, Name = "control " + Addr }.Start();
             return;
@@ -261,12 +286,30 @@ public sealed class ScrcpySession : IDisposable
         videoSock = first;
         controlSock = await AdbClient.OpenServiceAsync(Addr, socketName, 8000, ct).ConfigureAwait(false);
         control = new NetworkStream(controlSock, ownsSocket: false);
-        Running = true;
-        Live[this] = 0;
+        MarkRunning();
         _ = Task.Run(WriterLoop);
         new Thread(VideoLoop) { IsBackground = true, Name = "video " + Addr, Priority = ThreadPriority.AboveNormal }.Start();
         new Thread(ControlLoop) { IsBackground = true, Name = "control " + Addr }.Start();
     }
+
+    /// <summary>
+    /// Phiên bắt đầu chạy — trừ khi nó đã bị đóng trong lúc đang mở kết nối (phóng to rồi đóng ngay, đổi USB↔WiFi…): khi đó
+    /// Close() đã chạy xong từ trước, không còn ai đóng các socket vừa mở → tự đóng ở đây, không để sót phiên "ma".
+    /// </summary>
+    void MarkRunning()
+    {
+        // đánh dấu TRƯỚC khi xem đã bị đóng chưa: Close() chạy xen vào đúng lúc này thì ít nhất một trong hai bên thấy được bên kia
+        Running = true;
+        started = true;
+        Live[this] = 0;
+        if (Volatile.Read(ref closedFlag) == 0) return;
+        started = false;
+        Running = false;
+        Live.TryRemove(this, out _);
+        throw new IOException("scrcpy-server đã thoát trước khi mở kết nối"); // StartAsync đóng các socket
+    }
+
+    void CloseSockets() { foreach (var s in new[] { videoSock, controlSock, shellSock }) { try { s?.Dispose(); } catch { } } }
 
     /// <summary>Kích thước màn hình hiện tại (đã tính xoay) — dùng cho phiên chỉ điều khiển.</summary>
     public async Task RefreshScreenSizeAsync()
@@ -283,14 +326,18 @@ public sealed class ScrcpySession : IDisposable
         if (Width == 0) { Width = 1080; Height = 2220; }
     }
 
-    void ReadShellLog()
+    /// <summary>
+    /// Đọc đầu ra của server suốt phiên. PHẢI bất đồng bộ: trước đây mỗi máy chiếm hẳn 1 luồng của ThreadPool chỉ để ngồi chờ. Vượt số
+    /// luồng CPU thì ThreadPool cấp thêm luồng rất chậm, nên lúc mở app các máy phải xếp hàng (đo với 60 máy giả lập, CPU 22 luồng: máy
+    /// cuối online sau 21 giây, nay 1,2 giây; ThreadPool 81 luồng, nay 23).
+    /// </summary>
+    async Task ReadShellLogAsync()
     {
         try
         {
             using var s = new NetworkStream(shellSock!, ownsSocket: false);
             using var r = new StreamReader(s, Encoding.UTF8);
-            string? line;
-            while ((line = r.ReadLine()) != null)
+            while (await r.ReadLineAsync().ConfigureAwait(false) is { } line)
             {
                 lock (logTail) { logTail.Enqueue(line); while (logTail.Count > 30) logTail.Dequeue(); }
             }
@@ -490,9 +537,10 @@ public sealed class ScrcpySession : IDisposable
         Running = false;
         Live.TryRemove(this, out _);
         sendQ.Writer.TryComplete();
-        foreach (var s in new[] { videoSock, controlSock, shellSock }) { try { s?.Dispose(); } catch { } }
+        CloseSockets();
         Ended?.Invoke(reason);
     }
 
-    public void Dispose() => Close("dừng");
+    volatile bool disposed;
+    public void Dispose() { disposed = true; Close("dừng"); }
 }

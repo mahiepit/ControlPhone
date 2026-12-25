@@ -125,16 +125,33 @@ public partial class MainWindow
     // ---------------- APK / tệp ----------------
     void PickApks(List<string>? ids)
     {
-        var ofd = new OpenFileDialog { Filter = "APK (*.apk;*.apks;*.xapk)|*.apk;*.apks;*.xapk|*.*|*.*", Multiselect = true, Title = T("Cài APK") };
+        // tiêu đề ghi rõ cài vào đâu (đang phóng to thì không thấy các máy khác)
+        var target = ids is { Count: 1 } && manager.Get(ids[0]) is { } d ? " — " + manager.LabelOf(d) : ids is { Count: > 1 } ? T(" ({0} máy)", ids.Count) : "";
+        var ofd = new OpenFileDialog { Filter = "APK (*.apk;*.apks;*.xapk;*.apkm)|*.apk;*.apks;*.xapk;*.apkm|*.*|*.*", Multiselect = true, Title = T("Cài APK") + target };
         if (ofd.ShowDialog(this) == true) InstallApks(ofd.FileNames.ToList(), ids);
     }
 
-    void InstallApks(List<string> files, List<string>? targetIds)
+    async void InstallApks(List<string> files, List<string>? targetIds)
     {
         var ids = targetIds ?? SelIds();
         if (ids.Count == 0 || files.Count == 0) return;
+        if (!ids.Any(id => manager.Get(id) is { Pending: false, ActiveAddr: not null })) { Ui.Toast("Máy đang mất kết nối", "err"); return; }
         var n = ids.Count > 1 ? T(" ({0} máy)", ids.Count) : "";
-        foreach (var f in files) Batch("install", ids, new() { ["file"] = f }, T("Cài {0}", Path.GetFileName(f)) + n);
+        foreach (var f in files)
+        {
+            var p = new Dictionary<string, object?> { ["file"] = f };
+            ApkBundle? bundle = null;
+            if (ApkBundle.IsBundle(f))
+            {
+                // gói nhiều phần: giải nén 1 lần (luồng nền) rồi cài cho mọi máy
+                try { bundle = await Task.Run(() => ApkBundle.Extract(f)); p["bundle"] = bundle; }
+                catch (Exception e) { Ui.Toast(Path.GetFileName(f) + ": " + T(e.Message), "err", 8000); continue; }
+            }
+            var task = Batch("install", ids, p, T("Cài {0}", Path.GetFileName(f)) + n);
+            if (bundle == null) continue;
+            if (task == null) bundle.Dispose();
+            else task.PropertyChanged += (_, _) => { if (task.Finished) bundle.Dispose(); }; // cài xong mọi máy → xoá tệp tạm
+        }
     }
 
     void DlgPush(List<string>? preFiles, List<string>? targetIds)

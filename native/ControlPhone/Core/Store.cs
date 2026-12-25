@@ -58,6 +58,8 @@ public sealed class DeviceMeta
     /// <summary>ro.serialno lúc kết nối USB gần nhất (để nhận ra chính máy này khi nó kết nối qua WiFi).</summary>
     public string? SerialNo { get; set; }
     public string? Wifi { get; set; }
+    /// <summary>Đường kết nối người dùng chọn riêng cho máy này ("usb" | "wifi"); null = theo cài đặt chung (PreferTransport).</summary>
+    public string? Prefer { get; set; }
     public bool Paused { get; set; }
     public bool KeyPushed { get; set; }
     /// <summary>
@@ -221,38 +223,63 @@ public static class Store
     public static void Flush()
     {
         if (saveBlocked) return; // cấu hình đọc lỗi lúc khởi động → không ghi đè dữ liệu thật
-        string json;
-        lock (gate) json = JsonSerializer.Serialize(State, Json);
-        try
+        lock (writeGate) // 2 lần ghi chồng nhau dùng chung tệp .tmp → lần sau (mới hơn) có thể bị mất
         {
-            if (System.IO.File.Exists(File))
+            if (Snapshot(() => State) is not { } json) { Save(); return; }
+            try
             {
-                // bản chụp đầu phiên + bản trước đó (khôi phục được nếu có sự cố)
-                if (!sessionBackupDone) { System.IO.File.Copy(File, File + ".session.bak", true); sessionBackupDone = true; }
-                System.IO.File.Copy(File, File + ".bak", true);
+                if (System.IO.File.Exists(File))
+                {
+                    // bản chụp đầu phiên + bản trước đó (khôi phục được nếu có sự cố)
+                    if (!sessionBackupDone) { System.IO.File.Copy(File, File + ".session.bak", true); sessionBackupDone = true; }
+                    System.IO.File.Copy(File, File + ".bak", true);
+                }
             }
+            catch { }
+            if (WriteAtomic(File, json)) { writeFails = 0; return; }
+            // tệp đang bị chương trình khác giữ (diệt virus, sao lưu…): thử lại thay vì im lặng mất thay đổi
+            if (++writeFails <= 5) lock (gate) saveTimer?.Change(2000, Timeout.Infinite);
         }
-        catch { }
-        WriteAtomic(File, json);
+    }
+
+    static readonly object writeGate = new();
+    static int writeFails;
+
+    /// <summary>
+    /// Chuyển sang JSON. Hàm ghi chạy ở luồng nền trong khi giao diện vẫn thêm/bớt máy, nhóm, địa chỉ: danh sách đổi giữa chừng
+    /// có thể làm JsonSerializer ném lỗi (lỗi trong Timer là sập cả app) → thử lại vài lần; vẫn không được thì trả về null.
+    /// </summary>
+    static string? Snapshot(Func<object> what)
+    {
+        for (int i = 0; i < 5; i++)
+        {
+            try { lock (gate) return JsonSerializer.Serialize(what(), Json); }
+            catch (Exception e) when (e is InvalidOperationException or ArgumentException or NullReferenceException or IndexOutOfRangeException) { Thread.Sleep(20); }
+        }
+        return null;
     }
 
     public static void FlushUi()
     {
         if (uiBlocked) return;
-        string json;
-        lock (gate) json = JsonSerializer.Serialize(Ui, Json);
-        WriteAtomic(UiFile, json);
+        lock (writeGate) { if (Snapshot(() => Ui) is { } json) WriteAtomic(UiFile, json); else SaveUi(); }
     }
 
-    static void WriteAtomic(string file, string json)
+    static bool WriteAtomic(string file, string json)
     {
-        try
+        for (int i = 0; ; i++)
         {
-            Directory.CreateDirectory(DataDir);
-            var tmp = file + ".tmp";
-            System.IO.File.WriteAllText(tmp, json);
-            System.IO.File.Move(tmp, file, overwrite: true);
+            try
+            {
+                Directory.CreateDirectory(DataDir);
+                var tmp = file + ".tmp";
+                System.IO.File.WriteAllText(tmp, json);
+                System.IO.File.Move(tmp, file, overwrite: true);
+                return true;
+            }
+            // phần mềm diệt virus / sao lưu giữ tệp trong chốc lát: thử lại ngay — lần ghi lúc thoát app không còn lần nào sau nó nữa
+            catch when (i < 4) { Thread.Sleep(100); }
+            catch { return false; /* thư mục chỉ đọc / tệp đang bị giữ lâu */ }
         }
-        catch { /* thư mục chỉ đọc: bỏ qua */ }
     }
 }

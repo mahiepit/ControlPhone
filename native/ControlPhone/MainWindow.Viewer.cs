@@ -45,6 +45,8 @@ public partial class MainWindow
             if (tip != null) b.ToolTip = T(tip);
             VFoot.Children.Add(b);
         }
+        // thanh thao tác của lưới bị ẩn khi phóng to → nút cài APK phải có ngay ở đây (đang đồng bộ thì cài cho cả nhóm)
+        Foot("Cài APK", "package", () => { if (ViewerDev is { } d) PickApks(MenuTargets(d)); }, "Cài APK vào máy đang phóng to (đang đồng bộ: cài cho cả nhóm). Có thể kéo thả tệp APK vào cửa sổ.");
         Foot("Ứng dụng", "apps", () => { if (ViewerDev is { } d) DlgApps([d.Id], d.Id); });
         Foot("Tệp", "folder", () => { if (ViewerDev is { } d) DlgFiles(d); });
         Foot("Thông tin", "info", () => { if (ViewerDev is { } d) DlgInfo(d); });
@@ -191,7 +193,7 @@ public partial class MainWindow
     {
         var fb = ViewerDev?.HqFrames;
         if (fb == null) return;
-        bool resized = false;
+        bool resized = false, busy = false;
         fb.TryTake((px, w, h) =>
         {
             if (vBmp == null || vBmp.PixelWidth != w || vBmp.PixelHeight != h)
@@ -200,8 +202,9 @@ public partial class MainWindow
                 VImg.Source = vBmp;
                 resized = true;
             }
-            vBmp.WritePixels(new Int32Rect(0, 0, w, h), px, w * 4, 0);
+            busy = !PhoneTile.CopyFrame(vBmp, px);
         });
+        if (busy) fb.MarkDirty(); // WPF còn đang vẽ khung trước: để nhịp sau
         if (resized) LayoutViewer();
         if (vBmp != null && VOv.Visibility == Visibility.Visible && (single == null || ViewerDev?.IsOnline == true)) VOv.Visibility = Visibility.Collapsed;
     }

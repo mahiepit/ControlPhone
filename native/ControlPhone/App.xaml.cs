@@ -31,9 +31,15 @@ public partial class App : Application
         if (!first) { try { single.WaitOne(10000); } catch (AbandonedMutexException) { } } // khởi động lại (đổi ngôn ngữ): chờ bản cũ thoát
         DispatcherUnhandledException += (_, ex) =>
         {
-            MessageBox.Show(ex.Exception.Message, "ControlPhone", MessageBoxButton.OK, MessageBoxImage.Warning);
             ex.Handled = true;
+            bool repeat = LogError("giao diện", ex.Exception);
+            // đang chạy: báo nhẹ ở góc. Hộp thoại chặn cả cửa sổ giữa lúc điều khiển, và lỗi lặp lại (hẹn giờ vẽ hình ~33 lần/giây) sẽ mở
+            // chồng hàng loạt hộp thoại. Chưa có cửa sổ chính (lỗi lúc khởi động) thì vẫn phải hiện hộp thoại.
+            if (Ui.ToastSink == null) MessageBox.Show(ex.Exception.Message, "ControlPhone", MessageBoxButton.OK, MessageBoxImage.Warning);
+            else if (!repeat) Ui.Toast(ex.Exception.Message, "err", 6000);
         };
+        // lỗi ở luồng nền làm app tắt ngang: ghi lại nguyên nhân trước khi tắt (trước đây tắt mà không để lại dấu vết gì)
+        AppDomain.CurrentDomain.UnhandledException += (_, ex) => LogError("luồng nền — app dừng", ex.ExceptionObject as Exception);
         // tránh các lần dọn rác dài làm khựng hình / chuột (luồng video cấp phát liên tục)
         System.Runtime.GCSettings.LatencyMode = System.Runtime.GCLatencyMode.SustainedLowLatency;
         OfferPreviousData();
@@ -59,6 +65,27 @@ public partial class App : Application
         MainWindow = main;
         ShutdownMode = ShutdownMode.OnMainWindowClose;
         main.Show();
+    }
+
+    static string lastError = "";
+    static long lastErrorAt;
+
+    /// <summary>Ghi lỗi vào data/logs/errors.log. Trả về true nếu là đúng lỗi vừa ghi trong 10 giây trước (không ghi lặp).</summary>
+    static bool LogError(string where, Exception? e)
+    {
+        var text = $"{where}: {e}";
+        long now = Environment.TickCount64;
+        if (text == lastError && now - lastErrorAt < 10_000) return true;
+        lastError = text; lastErrorAt = now;
+        try
+        {
+            var file = System.IO.Path.Combine(Store.DataDir, "logs", "errors.log");
+            System.IO.Directory.CreateDirectory(System.IO.Path.GetDirectoryName(file)!);
+            if (System.IO.File.Exists(file) && new System.IO.FileInfo(file).Length > 512 * 1024) System.IO.File.Delete(file);
+            System.IO.File.AppendAllText(file, $"===== {DateTime.Now:yyyy-MM-dd HH:mm:ss} · v{typeof(App).Assembly.GetName().Version?.ToString(3)} · {text}\n\n");
+        }
+        catch { /* nhật ký không bắt buộc */ }
+        return false;
     }
 
     /// <summary>Khởi động lại app ở chế độ khác (đóng cửa sổ hiện tại sau khi gọi).</summary>

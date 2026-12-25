@@ -62,14 +62,14 @@ UI languages: English · Tiếng Việt · 简体中文 · 繁體中文 · Deuts
 **Batch tools (for all selected phones)**
 - Back / Home / Recents / Power / Volume / unlock / screen off-on
 - Send text, paste, open URL, launch / stop / clear / uninstall apps
-- Install APK (or drag & drop `.apk` files onto the window), push files, file browser (download / upload / delete)
+- Install APK — `.apk` or split packages (`.apks`, `.xapk`, `.apkm`) — from the toolbar, from the zoom view, or by drag & drop; push files, file browser (download / upload / delete)
 - ADB shell (optionally as root) with per-phone results, batch screenshots
 - Zoom view: one click copies a full-resolution screenshot to the PC clipboard — just paste it anywhere with Ctrl+V
 - Rename, renumber, groups, filters, search, battery & temperature at a glance
 
 **Connections**
 - **USB** — detected instantly.
-- **Wi-Fi** — USB → Wi-Fi in one click (and Wi-Fi → USB to switch back), connect by IP, LAN scan, Android 11+ pairing code. A phone connected by both USB and Wi-Fi appears once and fails over automatically; Wi-Fi phones reconnect automatically.
+- **Wi-Fi** — USB → Wi-Fi / LAN in one click (and back to USB), for one phone or for all selected phones at once (*Connect* button in the toolbar); each phone remembers its choice. Connect by IP, LAN scan, Android 11+ pairing code. A phone connected by both USB and Wi-Fi appears once and fails over automatically; Wi-Fi phones reconnect automatically.
 - **Two modes on launch (ControlPhone 2.1+)** — *Control All Devices* (the whole set of phones, grid + sync) or *Show only 1 phone*: pick a phone from the list and ControlPhone connects only to that phone and shows it large — the smoothest way to work on one phone. Switch any time from the top bar.
 - **Root** — detected automatically; root shell, permanent ADB over Wi-Fi, and auto-installs this PC's ADB key into `/data/misc/adb/adb_keys` so rooted phones never ask "Allow USB debugging?" again (ideal for screenless box phones). The key is re-checked every time a phone connects and put back if Android removed it, and on Android 11+ the automatic 7-day revocation of USB debugging authorizations is turned off (`adb_allowed_connection_time = 0`). If a phone that runs Xiaowei's `xwdb` module (its own root adbd on Wi-Fi port 15555) still ends up waiting for "Allow USB debugging?", ControlPhone goes in through xwdb, puts the key back, reconnects USB and closes the leftover dialog — the phone is back in a few seconds without anyone tapping Allow. A new phone whose xwdb address is not known yet is found by scanning port 15555 on the PC's local networks and matching its USB serial.
 - **Autoboot (rooted, Android 7+, ControlPhone 2.1.2+)** — box phones have no power button: a phone that powers off with the cable in (or sometimes after a reboot) stops on the charging screen and disappears from USB. ControlPhone installs `/system/etc/init/n9autoboot.rc` once per phone (skipped if already there, no reboot), so a phone that lands in charging mode boots straight into Android. Installs are logged to `data\logs\autoboot.log`.

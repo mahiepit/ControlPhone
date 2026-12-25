@@ -48,7 +48,7 @@ public partial class MainWindow
         PreviewTextInput += OnTextInput;
         DragEnter += OnDragEnter;
         DragLeave += (_, _) => DropOverlay.Visibility = Visibility.Collapsed;
-        DragOver += (_, e) => { e.Effects = e.Data.GetDataPresent(DataFormats.FileDrop) ? DragDropEffects.Copy : DragDropEffects.None; e.Handled = true; };
+        DragOver += (_, e) => { e.Effects = e.Data.GetDataPresent(DataFormats.FileDrop) ? DragDropEffects.Copy : DragDropEffects.None; e.Handled = true; if (DropOverlay.IsVisible) ShowDropTarget(e); };
         Drop += OnDrop;
     }
 
@@ -433,18 +433,40 @@ public partial class MainWindow
     void OnDragEnter(object sender, DragEventArgs e)
     {
         if (!e.Data.GetDataPresent(DataFormats.FileDrop)) return;
-        DropText.Text = T("Thả tệp: .apk → cài đặt · tệp khác → gửi vào /sdcard/Download ({0} máy đang chọn)", selected.Count);
+        ShowDropTarget(e);
         DropOverlay.Visibility = Visibility.Visible;
+    }
+
+    /// <summary>
+    /// Máy nhận tệp thả vào: thả lên màn hình lớn (hoặc đang ẩn lưới / chế độ 1 máy) → máy đang phóng to, đang đồng bộ thì cả nhóm;
+    /// thả lên lưới → các máy đang chọn. Trước đây luôn là các máy đang chọn, kể cả khi đang phóng to một máy khác.
+    /// </summary>
+    (PhoneDevice? Viewer, List<string> Ids) DropTargets(DragEventArgs e)
+    {
+        if (ViewerDev is { } d && (focusMode || single != null || new Rect(ViewerPane.RenderSize).Contains(e.GetPosition(ViewerPane)))) return (d, MenuTargets(d));
+        return (null, SelIds(quiet: true));
+    }
+
+    void ShowDropTarget(DragEventArgs e)
+    {
+        var (v, ids) = DropTargets(e);
+        var text = v != null && ids.Count == 1
+            ? T("Thả tệp: .apk → cài đặt · tệp khác → gửi vào /sdcard/Download (máy đang phóng to: {0})", manager.LabelOf(v))
+            : v != null ? T("Thả tệp: .apk → cài đặt · tệp khác → gửi vào /sdcard/Download ({0} máy đang đồng bộ)", ids.Count)
+            : T("Thả tệp: .apk → cài đặt · tệp khác → gửi vào /sdcard/Download ({0} máy đang chọn)", ids.Count);
+        if (DropText.Text != text) DropText.Text = text;
     }
 
     void OnDrop(object sender, DragEventArgs e)
     {
         DropOverlay.Visibility = Visibility.Collapsed;
         if (e.Data.GetData(DataFormats.FileDrop) is not string[] files || files.Length == 0) return;
-        if (SelIds().Count == 0) return;
-        var apks = files.Where(f => Path.GetExtension(f).Equals(".apk", StringComparison.OrdinalIgnoreCase)).ToList();
+        var (viewer, ids) = DropTargets(e);
+        if (viewer == null && SelIds().Count == 0) return; // chưa chọn máy nào: SelIds đã nhắc
+        var apks = files.Where(f => File.Exists(f) && ApkBundle.IsInstallable(f)).ToList();
         var others = files.Where(f => File.Exists(f) && !apks.Contains(f)).ToList();
-        if (apks.Count > 0) InstallApks(apks, null);
-        if (others.Count > 0) DlgPush(others, null);
+        if (apks.Count > 0) InstallApks(apks, ids);
+        // mở hộp thoại sau khi thao tác thả kết thúc (mở ngay thì cửa sổ Explorer nguồn bị đứng tới khi đóng hộp thoại)
+        if (others.Count > 0) Dispatcher.BeginInvoke(() => DlgPush(others, ids));
     }
 }

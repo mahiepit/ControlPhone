@@ -330,7 +330,7 @@ public partial class MainWindow : Window
     List<string> SelIds(bool quiet = false)
     {
         var ids = selected.Where(id => manager.Get(id) is { Pending: false } d && d.Status != "offline").ToList();
-        if (ids.Count == 0 && !quiet) Ui.Toast("Hãy chọn ít nhất 1 máy (click vào ô, kéo khung, hoặc Ctrl+A)", "err");
+        if (ids.Count == 0 && !quiet) Ui.Toast(selected.Any(id => manager.Get(id) != null) ? "Máy đang mất kết nối" : "Hãy chọn ít nhất 1 máy (click vào ô, kéo khung, hoặc Ctrl+A)", "err");
         return ids;
     }
 
@@ -489,6 +489,7 @@ public partial class MainWindow : Window
         };
         void Add(string text, string icon, Action a) { var b = Ui.Btn(text, icon, "Btn", (_, _) => a()); b.HorizontalContentAlignment = HorizontalAlignment.Left; b.Margin = new Thickness(0, 0, 0, 6); ConnPanel.Children.Add(b); }
         Add("USB → WiFi (máy đã chọn)", "wifi", () => ToWifi(SelIds()));
+        Add("WiFi → USB (máy đã chọn)", "usb", () => ToUsb(SelIds()));
         Add("Quét mạng LAN", "scan", DlgScan);
         Add("Ghép nối mã (Android 11+)", "key", DlgPair);
         Add("Chế độ OTG (scrcpy)", "usb", DlgOtg);

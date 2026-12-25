@@ -34,6 +34,7 @@ public static class StallWatch
             while (true)
             {
                 long sent = Clock.ElapsedMilliseconds;
+                var gc0 = GC.GetTotalPauseDuration();
                 int done = 0;
                 ui.BeginInvoke(DispatcherPriority.Input, () => Interlocked.Exchange(ref done, 1));
                 Thread.Sleep(200);
@@ -43,11 +44,15 @@ public static class StallWatch
                     var what = current; var opAge = current != "" ? Clock.ElapsedMilliseconds - currentSince : 0;
                     while (Volatile.Read(ref done) == 0 && Clock.ElapsedMilliseconds - sent < 30_000) Thread.Sleep(20);
                     var ms = Clock.ElapsedMilliseconds - sent;
+                    // tách 3 nguyên nhân từng bị gộp chung "không rõ": GC dừng app bao lâu, app đang chiếm bao nhiêu RAM, PC có cạn RAM không
+                    var gcMs = (int)(GC.GetTotalPauseDuration() - gc0).TotalMilliseconds;
+                    var mem = GC.GetGCMemoryInfo();
+                    var ram = mem.TotalAvailableMemoryBytes > 0 ? mem.MemoryLoadBytes * 100 / mem.TotalAvailableMemoryBytes : 0;
                     try
                     {
                         Directory.CreateDirectory(Path.GetDirectoryName(file)!);
                         if (File.Exists(file) && new FileInfo(file).Length > 512 * 1024) File.Delete(file);
-                        File.AppendAllText(file, $"{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff} · đứng ≥ {ms} ms · đang chạy: {(what != "" ? $"{what} (đã {opAge} ms)" : "(không rõ — WPF vẽ/bố cục hoặc GC)")} · GC {GC.CollectionCount(0)}/{GC.CollectionCount(1)}/{GC.CollectionCount(2)} · v{typeof(StallWatch).Assembly.GetName().Version?.ToString(3)}\n");
+                        File.AppendAllText(file, $"{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff} · đứng ≥ {ms} ms · đang chạy: {(what != "" ? $"{what} (đã {opAge} ms)" : "(không rõ — WPF vẽ/bố cục, GC hoặc PC cạn RAM)")} · GC {GC.CollectionCount(0)}/{GC.CollectionCount(1)}/{GC.CollectionCount(2)} dừng {gcMs} ms · app {Environment.WorkingSet >> 20} MB · RAM máy {ram}% · v{typeof(StallWatch).Assembly.GetName().Version?.ToString(3)}\n");
                     }
                     catch { }
                 }

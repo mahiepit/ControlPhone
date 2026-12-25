@@ -173,6 +173,18 @@ public static class AdbClient
         return Task.Run(() => RunCoreAsync(argList, timeoutMs));
     }
 
+    // Process.Start của .NET giữ một khoá chung: nhiều lệnh cùng lúc vẫn phải tạo tiến trình lần lượt, và mỗi lệnh chờ khoá chiếm 1 luồng
+    // nền → chờ bất đồng bộ ở đây, không để cả ThreadPool kẹt trong khoá đó
+    static readonly SemaphoreSlim startGate = new(2);
+
+    /// <summary>
+    /// Đọc đầu ra của adb.exe bằng luồng riêng. Ống dẫn của tiến trình con không đọc bất đồng bộ thật được: ReadToEndAsync chiếm 2 luồng của
+    /// ThreadPool cho tới khi adb.exe thoát — cài APK / gửi tệp cho nhiều máy cùng lúc là hết luồng, lệnh chạm của cả dàn phải chờ
+    /// (đo với 60 máy giả lập: có lúc trễ tới 2 giây).
+    /// </summary>
+    static Task<string> ReadAllAsync(StreamReader r) => Task.Factory.StartNew(
+        () => { try { return r.ReadToEnd(); } catch { return ""; } }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
+
     static async Task<(int Code, string Out)> RunCoreAsync(List<string> argList, int timeoutMs)
     {
         if (exiting && argList.FirstOrDefault() != "kill-server") return (1, "ControlPhone is exiting");
@@ -185,13 +197,20 @@ public static class AdbClient
         foreach (var a in args) psi.ArgumentList.Add(a);
         try
         {
-            using var p = Process.Start(psi)!;
-            var outTask = p.StandardOutput.ReadToEndAsync();
-            var errTask = p.StandardError.ReadToEndAsync();
+            Process started;
+            await startGate.WaitAsync().ConfigureAwait(false);
+            try { started = Process.Start(psi)!; }
+            finally { startGate.Release(); }
+            using var p = started;
+            var outTask = ReadAllAsync(p.StandardOutput);
+            var errTask = ReadAllAsync(p.StandardError);
             using var cts = new CancellationTokenSource(timeoutMs);
             try { await p.WaitForExitAsync(cts.Token).ConfigureAwait(false); }
             catch (OperationCanceledException) { try { p.Kill(true); } catch { /* bỏ qua */ } return (-1, "timeout"); }
-            return (p.ExitCode, ((await outTask) + (await errTask)).Trim());
+            // adb.exe đã thoát nhưng tiến trình con (adb server vừa được nó bật) có thể còn giữ đầu ra → không chờ mãi
+            var all = Task.WhenAll(outTask, errTask);
+            if (await Task.WhenAny(all, Task.Delay(3000)).ConfigureAwait(false) != all) return (p.ExitCode, "");
+            return (p.ExitCode, string.Concat(await all).Trim());
         }
         catch (Exception e) { return (-1, e.Message); }
     }
