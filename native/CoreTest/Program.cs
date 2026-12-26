@@ -117,6 +117,28 @@ if (args.Contains("lanunit"))
     UiDo(() => { foreach (var k in offDict.Keys.ToList()) offDict[k] -= 31_000; typeof(DeviceManager).GetMethod("DropDeadNetTransports", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.Invoke(mgrU, null); });
     Check(Ui(() => offDict.Count) == 0, "Quá 30 giây: ngắt kết nối mạng đã chết");
     UiDo(() => onTrack.Invoke(mgrU, [new List<AdbDevice>()]));
+    // v2.2.7: lọc & bỏ trùng IP WiFi tự nối lại (bỏ bản ghi DHCP cũ trùng IP máy đang online USB/WiFi) + huỷ lệnh adb khi tắt app
+    var activeUsb = Ui(() => { var d = new PhoneDevice("usb1") { ActiveAddr = "usb1", Ip = "192.168.0.57" }; d.Transports["usb1"] = "usb"; return d; });
+    var preferWifiPhone = Ui(() => { var d = new PhoneDevice("usb2") { ActiveAddr = "usb2", Ip = "192.168.0.58" }; d.Transports["usb2"] = "usb"; return d; });
+    var histDevices = new Dictionary<string, DeviceMeta>
+    {
+        ["old1"] = new() { Wifi = "192.168.0.160:5555" },
+        ["old2"] = new() { Wifi = "192.168.0.160:5555" }, // trùng IP DHCP cũ
+        ["old3"] = new() { Wifi = "192.168.0.57:5555" },  // trùng IP máy đang online USB
+        ["old4"] = new() { Wifi = "192.168.0.44:5555" },  // trùng IP máy đang online WiFi
+        ["usb2"] = new() { Wifi = "192.168.0.58:5555", Prefer = "wifi" }, // người dùng chọn dùng WiFi dù đang cắm cáp
+    };
+    var activeMap = new Dictionary<string, PhoneDevice> { ["usb1"] = activeUsb, ["usb2"] = preferWifiPhone };
+    var serStates = new Dictionary<string, string> { ["usb1"] = "device", ["usb2"] = "device", ["192.168.0.44:5555"] = "device" };
+    var pickedWifi = DeviceManager.SelectWifiReconnectTargets(histDevices, activeMap, serStates, new Dictionary<string, (int, long)>(), 1000);
+    Check(pickedWifi.Count == 2 && pickedWifi.Contains("192.168.0.160:5555") && pickedWifi.Contains("192.168.0.58:5555"),
+        "Tự nối WiFi: bỏ trùng IP, bỏ IP đang online USB/WiFi, giữ máy chọn Prefer=wifi", string.Join(", ", pickedWifi));
+    using (var cancelCts = new CancellationTokenSource())
+    {
+        cancelCts.Cancel();
+        var cancelledRun = await AdbClient.RunAsync(["version"], 5000, cancelCts.Token);
+        Check(cancelledRun.Code != 0, "AdbClient.RunAsync từ chối sinh adb.exe khi CancellationToken đã huỷ", $"{cancelledRun.Code}: {cancelledRun.Out}");
+    }
     Console.WriteLine($"\n>>> {pass} đạt, {fail} lỗi");
     return 0;
 }

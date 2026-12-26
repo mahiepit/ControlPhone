@@ -116,6 +116,7 @@ public partial class App : Application
 
     protected override void OnExit(ExitEventArgs e)
     {
+        ControlPhone.Adb.AdbClient.KillAllRunningProcs();
         Store.Flush();
         Store.FlushUi();
         try { single?.ReleaseMutex(); } catch { }

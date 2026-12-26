@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.IO;
 using System.Net.Sockets;
@@ -161,16 +162,38 @@ public static class AdbClient
 
     // Đang thoát: không chạy thêm adb.exe nào (mọi lệnh adb.exe đều tự BẬT LẠI adb server nếu nó đang tắt)
     static volatile bool exiting;
+    static readonly ConcurrentDictionary<int, Process> runningProcs = new();
+    static readonly CancellationTokenSource exitCts = new();
+
+    /// <summary>Dừng ngay mọi tiến trình con adb.exe đang chạy (không khoá cờ thoát toàn cục — dùng khi Dispose).</summary>
+    public static void CancelAllRunningProcs()
+    {
+        foreach (var (pid, proc) in runningProcs.ToArray())
+        {
+            if (runningProcs.TryRemove(pid, out _))
+            {
+                try { if (!proc.HasExited) proc.Kill(true); } catch { /* bỏ qua */ }
+            }
+        }
+    }
+
+    /// <summary>Chặn sinh thêm adb.exe và kill sạch toàn bộ adb.exe con đang chạy (tránh tiến trình mồ côi kẹt cổng 5037).</summary>
+    public static void KillAllRunningProcs()
+    {
+        exiting = true;
+        try { exitCts.Cancel(); } catch { /* bỏ qua */ }
+        CancelAllRunningProcs();
+    }
 
     /// <summary>
     /// Chạy adb.exe (push / start-server / kill-server ...). Không bao giờ ném lỗi. Luôn chạy ở luồng nền: Process.Start
     /// có thể mất vài trăm ms (máy bận, phần mềm diệt virus quét adb.exe) — gọi từ luồng giao diện là cửa sổ đứng hình
     /// (đã đo: tự kết nối lại WiFi mỗi 20 giây làm cửa sổ đơ 0,3–0,5 giây).
     /// </summary>
-    public static Task<(int Code, string Out)> RunAsync(IEnumerable<string> args, int timeoutMs = 60000)
+    public static Task<(int Code, string Out)> RunAsync(IEnumerable<string> args, int timeoutMs = 60000, CancellationToken ct = default)
     {
         var argList = args.ToList();
-        return Task.Run(() => RunCoreAsync(argList, timeoutMs));
+        return Task.Run(() => RunCoreAsync(argList, timeoutMs, ct));
     }
 
     // Process.Start của .NET giữ một khoá chung: nhiều lệnh cùng lúc vẫn phải tạo tiến trình lần lượt, và mỗi lệnh chờ khoá chiếm 1 luồng
@@ -185,32 +208,50 @@ public static class AdbClient
     static Task<string> ReadAllAsync(StreamReader r) => Task.Factory.StartNew(
         () => { try { return r.ReadToEnd(); } catch { return ""; } }, CancellationToken.None, TaskCreationOptions.LongRunning, TaskScheduler.Default);
 
-    static async Task<(int Code, string Out)> RunCoreAsync(List<string> argList, int timeoutMs)
+    static async Task<(int Code, string Out)> RunCoreAsync(List<string> argList, int timeoutMs, CancellationToken ct)
     {
-        if (exiting && argList.FirstOrDefault() != "kill-server") return (1, "ControlPhone is exiting");
-        IEnumerable<string> args = argList;
+        bool isKillServer = argList.FirstOrDefault() == "kill-server";
+        if ((exiting || ct.IsCancellationRequested) && !isKillServer) return (1, "ControlPhone is exiting");
         var psi = new ProcessStartInfo(AdbPath)
         {
             UseShellExecute = false, CreateNoWindow = true,
             RedirectStandardOutput = true, RedirectStandardError = true,
         };
-        foreach (var a in args) psi.ArgumentList.Add(a);
+        foreach (var a in argList) psi.ArgumentList.Add(a);
+        using var cts = isKillServer
+            ? new CancellationTokenSource(timeoutMs)
+            : CancellationTokenSource.CreateLinkedTokenSource(ct, exitCts.Token);
+        if (!isKillServer) cts.CancelAfter(timeoutMs);
         try
         {
             Process started;
-            await startGate.WaitAsync().ConfigureAwait(false);
-            try { started = Process.Start(psi)!; }
+            try { await startGate.WaitAsync(cts.Token).ConfigureAwait(false); }
+            catch (OperationCanceledException) { return (-1, ct.IsCancellationRequested || exitCts.IsCancellationRequested ? "cancelled" : "timeout"); }
+            try
+            {
+                if ((exiting || ct.IsCancellationRequested) && !isKillServer) return (1, "ControlPhone is exiting");
+                started = Process.Start(psi)!;
+            }
             finally { startGate.Release(); }
             using var p = started;
-            var outTask = ReadAllAsync(p.StandardOutput);
-            var errTask = ReadAllAsync(p.StandardError);
-            using var cts = new CancellationTokenSource(timeoutMs);
-            try { await p.WaitForExitAsync(cts.Token).ConfigureAwait(false); }
-            catch (OperationCanceledException) { try { p.Kill(true); } catch { /* bỏ qua */ } return (-1, "timeout"); }
-            // adb.exe đã thoát nhưng tiến trình con (adb server vừa được nó bật) có thể còn giữ đầu ra → không chờ mãi
-            var all = Task.WhenAll(outTask, errTask);
-            if (await Task.WhenAny(all, Task.Delay(3000)).ConfigureAwait(false) != all) return (p.ExitCode, "");
-            return (p.ExitCode, string.Concat(await all).Trim());
+            int pid = p.Id;
+            if (!isKillServer) runningProcs[pid] = p;
+            try
+            {
+                var outTask = ReadAllAsync(p.StandardOutput);
+                var errTask = ReadAllAsync(p.StandardError);
+                try { await p.WaitForExitAsync(cts.Token).ConfigureAwait(false); }
+                catch (OperationCanceledException)
+                {
+                    try { p.Kill(true); } catch { /* bỏ qua */ }
+                    return (-1, ct.IsCancellationRequested || exitCts.IsCancellationRequested ? "cancelled" : "timeout");
+                }
+                // adb.exe đã thoát nhưng tiến trình con (adb server vừa được nó bật) có thể còn giữ đầu ra → không chờ mãi
+                var all = Task.WhenAll(outTask, errTask);
+                if (await Task.WhenAny(all, Task.Delay(3000)).ConfigureAwait(false) != all) return (p.ExitCode, "");
+                return (p.ExitCode, string.Concat(await all).Trim());
+            }
+            finally { runningProcs.TryRemove(pid, out _); }
         }
         catch (Exception e) { return (-1, e.Message); }
     }
@@ -284,7 +325,7 @@ public static class AdbClient
     /// </summary>
     public static async Task<string> StopServerIfUnusedAsync()
     {
-        exiting = true;
+        KillAllRunningProcs();
         if (Environment.GetEnvironmentVariable("CP_KEEP_ADB") != null) return "CP_KEEP_ADB set - keeping adb running";
         var port = ":" + Port;
         int myPid = Environment.ProcessId;

@@ -150,18 +150,22 @@ public sealed class DeviceManager : IDisposable
         open.GroupBy(o => o.Ip).Select(g => g.OrderBy(o => Array.IndexOf(ports, o.Port)).First()).Select(o => $"{o.Ip}:{o.Port}").ToList();
 
     /// <summary>Các (IP, cổng) trong mạng LAN của PC đang mở một trong các cổng, trừ IP cần bỏ qua.</summary>
-    static async Task<List<(string Ip, int Port)>> ScanLanAsync(int[] ports, HashSet<string> skipIps)
+    static async Task<List<(string Ip, int Port)>> ScanLanAsync(int[] ports, HashSet<string> skipIps, CancellationToken ct = default)
     {
         var hosts = Actions.LocalHosts().Where(h => !skipIps.Contains(h)).ToList();
         var open = new System.Collections.Concurrent.ConcurrentBag<(string, int)>();
         using var lim = new SemaphoreSlim(128);
         await Task.WhenAll(hosts.SelectMany(h => ports.Select(port => (h, port))).Select(async x =>
         {
-            await lim.WaitAsync().ConfigureAwait(false);
+            if (ct.IsCancellationRequested) return;
+            try { await lim.WaitAsync(ct).ConfigureAwait(false); }
+            catch (OperationCanceledException) { return; }
             try
             {
+                if (ct.IsCancellationRequested) return;
                 using var c = new System.Net.Sockets.TcpClient();
-                using var t = new CancellationTokenSource(500);
+                using var t = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                t.CancelAfter(500);
                 await c.ConnectAsync(x.h, x.port, t.Token).ConfigureAwait(false);
                 open.Add((x.h, x.port));
             }
@@ -188,19 +192,24 @@ public sealed class DeviceManager : IDisposable
             var ports = ParsePorts(Store.Settings.LanPorts);
             var skip = byId.Values.Where(d => d.HasUsb && d.Ip != "").Select(d => d.Ip).ToHashSet();
             foreach (var a in serialStates.Keys.Where(AdbClient.IsWifiSerial)) skip.Add(a.Split(':')[0]); // IP đã có kết nối
-            var open = await ScanLanAsync(ports, skip);
+            var open = await ScanLanAsync(ports, skip, cts.Token);
+            if (stopping || cts.IsCancellationRequested) return;
             long now = Environment.TickCount64;
             // lịch thử thưa riêng của bước quét: cổng vừa quét thấy mở thì adbd đang nghe — không bị chặn bởi những lần
             // "nối lại theo IP cũ" thất bại lúc box đang chuyển chế độ (máy chưa có mạng, có thể đã giãn tới 10 phút)
             var targets = PickLanTargets(open, ports).Where(a => (AddrFilter?.Invoke(a) ?? true) && !healing.ContainsKey(a)
                 && !(lanBackoff.TryGetValue(a, out var b) && now < b.NextAt)).ToList();
-            using var lim = new SemaphoreSlim(8);
+            using var lim = new SemaphoreSlim(4);
             await Task.WhenAll(targets.Select(async t =>
             {
-                await lim.WaitAsync();
+                if (stopping || cts.IsCancellationRequested) return;
+                try { await lim.WaitAsync(cts.Token); }
+                catch (OperationCanceledException) { return; }
                 try
                 {
-                    var r = await AdbClient.RunAsync(["connect", t], 8000);
+                    if (stopping || cts.IsCancellationRequested) return;
+                    var r = await AdbClient.RunAsync(["connect", t], 8000, cts.Token);
+                    if (stopping || cts.IsCancellationRequested) return;
                     bool ok = r.Out.Contains("connected to", StringComparison.OrdinalIgnoreCase) && !r.Out.Contains("unable", StringComparison.OrdinalIgnoreCase);
                     await ui.InvokeAsync(() =>
                     {
@@ -1434,59 +1443,115 @@ public sealed class DeviceManager : IDisposable
     bool wifiBusy;
 
     /// <summary>Cổng TCP có mở không (rẻ: không sinh tiến trình adb.exe).</summary>
-    static async Task<bool> PortOpenAsync(string host, int port, int timeoutMs)
+    static async Task<bool> PortOpenAsync(string host, int port, int timeoutMs, CancellationToken ct = default)
     {
         try
         {
             using var c = new System.Net.Sockets.TcpClient();
-            using var t = new CancellationTokenSource(timeoutMs);
+            using var t = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            t.CancelAfter(timeoutMs);
             await c.ConnectAsync(host, port, t.Token).ConfigureAwait(false);
             return true;
         }
         catch { return false; }
     }
 
+    static bool TryParseHostPort(string addr, out string host, out int port)
+    {
+        host = ""; port = 5555;
+        if (string.IsNullOrWhiteSpace(addr)) return false;
+        var clean = addr.Split("@t")[0].Trim();
+        int colon = clean.LastIndexOf(':');
+        if (colon <= 0 || colon >= clean.Length - 1) return false;
+        host = clean[..colon].Trim();
+        return host.Length > 0 && int.TryParse(clean[(colon + 1)..], out port) && port is > 0 and < 65536;
+    }
+
+    /// <summary>Lọc & bỏ trùng danh sách IP WiFi cần tự nối lại (bỏ IP đã có đường USB/WiFi đang chạy để tránh bản ghi DHCP cũ spam).</summary>
+    public static List<string> SelectWifiReconnectTargets(
+        IEnumerable<KeyValuePair<string, DeviceMeta>> devices,
+        IReadOnlyDictionary<string, PhoneDevice> activeById,
+        IReadOnlyDictionary<string, string> currentSerialStates,
+        IReadOnlyDictionary<string, (int Fails, long NextAt)> backoff,
+        long nowMs)
+    {
+        var usbIps = activeById.Values.Where(d => d.HasUsb && d.Ip != "").Select(d => d.Ip).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var connectedWifiIps = currentSerialStates.Keys.Where(AdbClient.IsWifiSerial).Select(a => a.Split(':')[0]).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var targets = new List<string>();
+        foreach (var (id, meta) in devices)
+        {
+            if (string.IsNullOrEmpty(meta.Wifi) || currentSerialStates.ContainsKey(meta.Wifi)) continue;
+            bool preferWifi = activeById.TryGetValue(id, out var d) && d.ActiveAddr != null && meta.Prefer == "wifi" && !d.HasWifi;
+            // chỉ tự nối lại khi máy đang không có kết nối nào (tránh làm phiền khi đã có USB) — trừ máy người dùng đã chọn dùng WiFi
+            if (d is { ActiveAddr: not null } && !preferWifi) continue;
+            // bản ghi cũ nhớ trùng IP DHCP của máy khác đang online sẵn (USB hoặc WiFi): bỏ qua để không spam adb connect
+            if (!preferWifi && TryParseHostPort(meta.Wifi, out var host, out _) && (usbIps.Contains(host) || connectedWifiIps.Contains(host))) continue;
+            if (backoff.TryGetValue(meta.Wifi, out var b) && nowMs < b.NextAt) continue;
+            if (seen.Add(meta.Wifi)) targets.Add(meta.Wifi);
+        }
+        return targets;
+    }
+
     async Task AutoReconnectWifiCoreAsync()
     {
-        var targets = new List<string>();
-        long now = Environment.TickCount64;
-        foreach (var (id, meta) in Store.State.Devices)
+        var targets = SelectWifiReconnectTargets(Store.State.Devices, byId, serialStates, wifiBackoff, Environment.TickCount64);
+        if (targets.Count == 0) return;
+
+        // 1) Thử cổng TCP (500ms) trước: máy đã tắt / đổi IP bị bỏ qua ngay mà KHÔNG gọi adb.exe connect
+        // (Windows adb server giữ Winsock SYN ~21s/lệnh và dễ nghẽn cứng cổng 5037 khi nhiều IP chết chồng lên nhau).
+        var reachable = new System.Collections.Concurrent.ConcurrentBag<string>();
+        var unreachable = new System.Collections.Concurrent.ConcurrentBag<string>();
+        using (var probe = new SemaphoreSlim(32))
         {
-            if (string.IsNullOrEmpty(meta.Wifi) || serialStates.ContainsKey(meta.Wifi)) continue;
-            // chỉ tự nối lại khi máy đang không có kết nối nào (tránh làm phiền khi đã có USB) — trừ máy người dùng đã chọn dùng WiFi:
-            // rớt mạng thì tạm về USB, có mạng lại là quay về WiFi
-            if (byId.TryGetValue(id, out var d) && d.ActiveAddr != null && !(meta.Prefer == "wifi" && !d.HasWifi)) continue;
-            // địa chỉ cứ thất bại (máy đã tắt / đổi IP): thử thưa dần tới 2 phút/lần thay vì mỗi 20 giây
-            if (wifiBackoff.TryGetValue(meta.Wifi, out var b) && now < b.NextAt) continue;
-            targets.Add(meta.Wifi);
-        }
-        using var lim = new SemaphoreSlim(8);
-        using var probe = new SemaphoreSlim(32);
-        await Task.WhenAll(targets.Distinct().Select(async t => // 2 mục cũ có thể cùng nhớ 1 địa chỉ
-        {
-            // thử cổng trước: máy đã tắt / rời mạng thì khỏi chạy adb.exe (mỗi lần 1 tiến trình, chờ tới 6 giây)
-            int colon = t.LastIndexOf(':');
-            bool open = true;
-            if (colon > 0 && System.Net.IPAddress.TryParse(t[..colon], out _) && int.TryParse(t[(colon + 1)..], out var port))
+            await Task.WhenAll(targets.Select(async t =>
             {
-                await probe.WaitAsync();
-                try { open = await PortOpenAsync(t[..colon], port, 1500); }
+                if (stopping || cts.IsCancellationRequested) return;
+                try { await probe.WaitAsync(cts.Token); }
+                catch (OperationCanceledException) { return; }
+                try
+                {
+                    if (stopping || cts.IsCancellationRequested) return;
+                    bool open = TryParseHostPort(t, out var host, out var port)
+                        && (!System.Net.IPAddress.TryParse(host, out _) || await PortOpenAsync(host, port, 500, cts.Token));
+                    if (open) reachable.Add(t); else unreachable.Add(t);
+                }
                 finally { probe.Release(); }
-            }
-            await lim.WaitAsync();
+            }));
+        }
+        if (stopping || cts.IsCancellationRequested) return;
+        if (!unreachable.IsEmpty)
+        {
+            await ui.InvokeAsync(() =>
+            {
+                long ts = Environment.TickCount64;
+                foreach (var t in unreachable)
+                {
+                    int fails = wifiBackoff.TryGetValue(t, out var old) ? old.Fails + 1 : 1;
+                    wifiBackoff[t] = (fails, ts + Math.Min(20_000L << Math.Min(fails, 5), 600_000));
+                }
+            });
+        }
+        if (reachable.IsEmpty) return;
+
+        // 2) Chỉ gọi adb.exe connect cho IP mở cổng thật, giới hạn 4 lệnh song song và huỷ ngay khi thoát/đổi chế độ.
+        using var lim = new SemaphoreSlim(4);
+        await Task.WhenAll(reachable.Select(async t =>
+        {
+            if (stopping || cts.IsCancellationRequested) return;
+            try { await lim.WaitAsync(cts.Token); }
+            catch (OperationCanceledException) { return; }
             try
             {
-                bool ok = false;
-                if (open)
-                {
-                    var r = await AdbClient.RunAsync(["connect", t], 6000);
-                    ok = r.Out.Contains("connected to", StringComparison.OrdinalIgnoreCase) && !r.Out.Contains("unable", StringComparison.OrdinalIgnoreCase);
-                }
+                if (stopping || cts.IsCancellationRequested) return;
+                var r = await AdbClient.RunAsync(["connect", t], 6000, cts.Token);
+                if (stopping || cts.IsCancellationRequested) return;
+                bool ok = r.Out.Contains("connected to", StringComparison.OrdinalIgnoreCase) && !r.Out.Contains("unable", StringComparison.OrdinalIgnoreCase);
                 await ui.InvokeAsync(() =>
                 {
                     if (ok) { wifiBackoff.Remove(t); return; }
                     int fails = wifiBackoff.TryGetValue(t, out var old) ? old.Fails + 1 : 1;
-                    wifiBackoff[t] = (fails, Environment.TickCount64 + Math.Min(20_000L << Math.Min(fails, 3), 120_000));
+                    wifiBackoff[t] = (fails, Environment.TickCount64 + Math.Min(20_000L << Math.Min(fails, 5), 600_000));
                 });
             }
             finally { lim.Release(); }
@@ -1520,6 +1585,7 @@ public sealed class DeviceManager : IDisposable
         stopping = true;
         infoTimer?.Stop(); wifiTimer?.Stop();
         cts.Cancel();
+        AdbClient.CancelAllRunningProcs();
         foreach (var d in byId.Values) { StopSessions(d); d.Recovery?.Dispose(); }
     }
 }
