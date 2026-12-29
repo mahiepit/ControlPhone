@@ -113,8 +113,8 @@ fn main() {
         res.set("ProductName", "ControlPhone");
         res.set("FileDescription", "ControlPhone 3 — Multi-phone Android Control Center (Rust / Direct3D 12)");
         res.set("LegalCopyright", "MIT © Thảo Gia");
-        res.set("FileVersion", "3.0.1.0");
-        res.set("ProductVersion", "3.0.1");
+        res.set("FileVersion", "3.0.2.0");
+        res.set("ProductVersion", "3.0.2");
         // PerMonitorV2 High-DPI manifest so text & phone screens stay razor-sharp on 125%/150%/200% Windows scaling
         res.set_manifest(
             r#"

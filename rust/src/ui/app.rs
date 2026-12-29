@@ -202,7 +202,7 @@ impl ControlPhoneApp {
             .map(|v| format!(" · FFmpeg {v}"))
             .unwrap_or_default();
         let side_foot = format!(
-            "ControlPhone v3.0.1 (Rust · Direct3D 12)\nADB: {}\nscrcpy-server 5.0{ff_ver}",
+            "ControlPhone v3.0.2 (Rust · Direct3D 12)\nADB: {}\nscrcpy-server 5.0{ff_ver}",
             adb::adb_path().display()
         );
 
@@ -4600,7 +4600,7 @@ impl ControlPhoneApp {
                         }
                         if styled_btn(ui, &self.palette, Some("copy"), &tr!("Sao chép báo cáo"), BtnKind::Default).clicked() {
                             let mut rep = vec![
-                                format!("ControlPhone v3.0.1 (Rust) diag — adb={adb_c} device={dev_c} tiles={tiles} dupSerials={dups}"),
+                                format!("ControlPhone v3.0.2 (Rust) diag — adb={adb_c} device={dev_c} tiles={tiles} dupSerials={dups}"),
                                 adb::adb_path().to_string_lossy().into_owned(),
                                 ver,
                             ];
@@ -5394,6 +5394,7 @@ impl ControlPhoneApp {
             "05_light_donate",
             "06_english_grid",
             "07_zoom_viewer",
+            "08_mode_picker_list",
         ];
 
         if self.selftest_step >= SHOT_NAMES.len() {
@@ -5459,6 +5460,25 @@ impl ControlPhoneApp {
                 if self.manager.get("R58M99001").is_some() {
                     self.open_viewer("R58M99001");
                 }
+            }
+            8 => {
+                self.close_viewer();
+                let picker = ModePickerState::new(true, true);
+                *picker.devices.lock() = adb::parse_device_list(
+                    "R58M99001 device product:crownlte model:SM_N960F transport_id:1\n\
+                     192.168.1.22:5555 device product:beyond1lte model:SM_G973F transport_id:2\n\
+                     192.168.0.52:5555 device product:star2lte model:SM_G965F transport_id:3\n",
+                );
+                picker.probed.lock().insert(
+                    "192.168.1.22:5555".to_string(),
+                    PickerProbeInfo {
+                        model: "SM-G973F".to_string(),
+                        serial_no: "R58M99002".to_string(),
+                        android_id: "bbbb2222cccc3333".to_string(),
+                        usb_sn: "R58M99002".to_string(),
+                    },
+                );
+                self.mode_picker = Some(picker);
             }
             _ => {}
         }

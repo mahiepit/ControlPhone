@@ -1,6 +1,6 @@
 [package]
 name = "controlphone"
-version = "3.0.1"
+version = "3.0.2"
 edition = "2021"
 authors = ["Thảo Gia <20877638+mahiepit@users.noreply.github.com>"]
 license = "MIT"

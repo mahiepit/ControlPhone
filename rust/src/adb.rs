@@ -19,6 +19,7 @@ pub struct AdbDevice {
     pub serial: String,
     pub state: String,
     pub transport_id: String,
+    pub model_hint: String,
     pub addr: String,
 }
 
@@ -649,11 +650,17 @@ pub fn parse_device_list(payload: &str) -> Vec<AdbDevice> {
             .find_map(|x| x.strip_prefix("transport_id:"))
             .unwrap_or("")
             .to_string();
+        let model_hint = parts
+            .iter()
+            .find_map(|x| x.strip_prefix("model:"))
+            .unwrap_or("")
+            .replace('_', " ");
         raw.push(AdbDevice {
             addr: serial.clone(),
             serial,
             state,
             transport_id: tid,
+            model_hint,
         });
     }
     let mut counts: HashMap<&str, usize> = HashMap::new();
@@ -784,8 +791,10 @@ R58M999999X      device usb:1-3 product:b model:M2 transport_id:21
         let parsed = parse_device_list(sample);
         assert_eq!(parsed.len(), 3);
         assert_eq!(parsed[0].addr, "0123456789ABCDEF@t14");
+        assert_eq!(parsed[0].model_hint, "M1");
         assert_eq!(parsed[1].addr, "0123456789ABCDEF@t19");
         assert_eq!(parsed[2].addr, "R58M999999X");
+        assert_eq!(parsed[2].model_hint, "M2");
         assert_eq!(
             split_addr(&parsed[0].addr),
             ("0123456789ABCDEF", Some("14"))

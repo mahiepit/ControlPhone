@@ -552,6 +552,56 @@ impl DeviceManager {
             .await;
         });
 
+        // Hẹn giờ 5 giây cho chế độ "Chỉ 1 máy" qua WiFi / OTG-LAN: tự nối lại đúng máy đó nếu rớt mạng hoặc khởi động lại
+        {
+            let me = self.clone();
+            tokio::spawn(async move {
+                let mut tick = tokio::time::interval(Duration::from_secs(5));
+                tick.tick().await;
+                loop {
+                    tick.tick().await;
+                    if me.stopping.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let Some(saddr) = me.single_addr.read().clone() else {
+                        continue;
+                    };
+                    if !adb::is_wifi_serial(&saddr) {
+                        continue;
+                    }
+                    let state = me.inner.read().serial_states.get(&saddr).cloned();
+                    if state.as_deref() == Some("device") {
+                        continue;
+                    }
+                    let base = adb::split_addr(&saddr).0.to_string();
+                    if state.as_deref() == Some("offline") {
+                        let _ = adb::run_adb(
+                            &["disconnect".to_string(), base.clone()],
+                            5000,
+                            Some(&me.stopping),
+                        )
+                        .await;
+                    }
+                    let reachable = if let Some((h, p)) = Self::try_parse_host_port(&base) {
+                        if h.parse::<IpAddr>().is_ok() {
+                            !adb::scan_tcp_ports(vec![(h.to_string(), p)], 500, &me.stopping)
+                                .await
+                                .is_empty()
+                        } else {
+                            true
+                        }
+                    } else {
+                        true
+                    };
+                    if reachable && !me.stopping.load(Ordering::Relaxed) {
+                        let _ =
+                            adb::run_adb(&["connect".to_string(), base], 6000, Some(&me.stopping))
+                                .await;
+                    }
+                }
+            });
+        }
+
         // Hẹn giờ 20 giây: cập nhật pin/IP, tự cấp quyền xwdb, dọn đường mạng chết, dọn cache backoff, tự nối lại WiFi & OTG/LAN
         {
             let me = self.clone();
@@ -579,11 +629,22 @@ impl DeviceManager {
             });
         }
 
-        // Quét OTG/LAN lần đầu sau 4 giây
+        // Tự nối lại các máy WiFi đã lưu ngay sau 1.2 giây khi mở app (không phải đợi chu kỳ 20 giây đầu tiên)
+        if store().state.read().settings.auto_reconnect_wifi {
+            let me = self.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(1200)).await;
+                if !me.stopping.load(Ordering::Relaxed) {
+                    me.auto_reconnect_wifi().await;
+                }
+            });
+        }
+
+        // Quét OTG/LAN lần đầu sau 2.5 giây
         if store().state.read().settings.lan_auto {
             let me = self.clone();
             tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_secs(4)).await;
+                tokio::time::sleep(Duration::from_millis(2500)).await;
                 if !me.stopping.load(Ordering::Relaxed) {
                     me.lan_discover().await;
                 }
@@ -623,10 +684,42 @@ impl DeviceManager {
             }
             d.dispose_decoders();
         }
-        *self.single_addr.write() = single;
+        *self.single_addr.write() = single.clone();
         let last = self.inner.read().last_track.clone();
         if !last.is_empty() {
-            self.on_track(last);
+            self.on_track(last.clone());
+        }
+        if !self.stopping.load(Ordering::Relaxed) {
+            match single {
+                None => {
+                    let m1 = self.clone();
+                    tokio::spawn(async move {
+                        m1.auto_reconnect_wifi().await;
+                    });
+                    let m2 = self.clone();
+                    tokio::spawn(async move {
+                        m2.lan_discover().await;
+                    });
+                }
+                Some(saddr) if adb::is_wifi_serial(&saddr) => {
+                    let already_online = last
+                        .iter()
+                        .any(|d| d.addr == saddr && d.state == "device");
+                    if !already_online {
+                        let stop_ref = self.clone();
+                        let base = adb::split_addr(&saddr).0.to_string();
+                        tokio::spawn(async move {
+                            let _ = adb::run_adb(
+                                &["connect".to_string(), base],
+                                6000,
+                                Some(&stop_ref.stopping),
+                            )
+                            .await;
+                        });
+                    }
+                }
+                _ => {}
+            }
         }
         self.repaint();
     }

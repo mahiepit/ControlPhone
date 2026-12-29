@@ -528,7 +528,7 @@ dependencies = [
 
 [[package]]
 name = "controlphone"
-version = "3.0.1"
+version = "3.0.2"
 dependencies = [
  "base64",
  "chrono",
