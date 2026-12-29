@@ -1,0 +1,50 @@
+[package]
+name = "controlphone"
+version = "3.0.0"
+edition = "2021"
+authors = ["Thảo Gia <20877638+mahiepit@users.noreply.github.com>"]
+license = "MIT"
+description = "ControlPhone 3 — 100% Native Rust + Direct3D 12 multi-phone Android control center"
+
+[[bin]]
+name = "ControlPhone"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.31", default-features = false, features = ["wgpu", "default_fonts"] }
+egui = "0.31"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time", "sync", "process", "fs", "macros"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+regex = "1"
+chrono = "0.4"
+base64 = "0.22"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+image = { version = "0.25", default-features = false, features = ["png", "bmp"] }
+rfd = "0.15"
+parking_lot = "0.12"
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Networking_WinSock",
+    "Win32_Storage_FileSystem",
+    "Win32_System_DataExchange",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "unwind"

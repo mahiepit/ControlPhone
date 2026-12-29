@@ -18,7 +18,7 @@ Ngôn ngữ giao diện: Tiếng Việt · English · 简体中文 · 繁體中�
 
 ---
 
-> **🆕 ControlPhone 2 — ứng dụng Windows chạy trực tiếp.** Từ bản 2.0, ControlPhone là ứng dụng Windows native (C# / WPF) với **đầy đủ chức năng của bản 1.x**: không web server, không cổng, không cửa sổ trình duyệt, không file `.bat`. Video được giải mã bằng **FFmpeg native**, mỗi máy một luồng giải mã. Tải **`ControlPhone-v2.x-win64.zip`** ở mục [Releases](https://github.com/mahiepit/ControlPhone/releases), giải nén và chạy **`ControlPhone.exe`** (đã kèm sẵn mọi thứ, không cần cài). Tên, số thứ tự, nhóm của bản 1.x được giữ nguyên: chép thư mục `data` cũ vào cạnh `ControlPhone.exe`. Mã nguồn: [`native/`](native/). Bản web (1.x, `ControlPhone.bat`) vẫn giữ trong kho mã.
+> **🆕 ControlPhone 3 — 100% Rust thuần + GPU Direct3D 12.** Từ bản 3.0, toàn bộ ứng dụng Windows của ControlPhone được viết lại bằng **Rust thuần** kết hợp dựng hình trực tiếp trên **GPU Direct3D 12 (`egui`/`wgpu`)** và giải mã video **FFmpeg + tập lệnh SIMD AVX2** (nhanh gần **3×**, **0 thu gom rác GC**, loại bỏ hoàn toàn hiện tượng khựng giao diện 200–500 ms của WPF trên dàn 100+ máy, tự giải phóng RAM của máy đang cuộn khuất / tạm dừng, đổi ngôn ngữ tức thì không cần khởi động lại). Tải **`ControlPhone-v3.x-win64.zip`** (~15 MB, nhẹ hơn 5× so với bản 2.x) ở mục [Releases](https://github.com/mahiepit/ControlPhone/releases), giải nén và chạy **`ControlPhone.exe`** — không cần cài `.NET`, không cần `Node.js` hay trình duyệt. Tên, số thứ tự, nhóm và cài đặt của bản 1.x / 2.x được giữ nguyên 100% (chép thư mục `data` cũ sang hoặc dùng *Nhập dữ liệu từ bản cũ…*). Mã nguồn: [`rust/`](rust/) (bản 2.x C#/WPF ở [`native/`](native/) và bản 1.x web `ControlPhone.bat` vẫn giữ trong kho mã).
 
 ## ✨ Điểm nổi bật
 
@@ -98,23 +98,30 @@ Ngôn ngữ giao diện: Tiếng Việt · English · 简体中文 · 繁體中�
 
 ## 📥 Cài đặt
 
-### Cách 1 — Bản ZIP (khuyên dùng, không cần cài thêm gì)
-1. Tải `ControlPhone-vX.Y.Z-win64.zip` ở mục [Releases](https://github.com/mahiepit/ControlPhone/releases).
+### Cách 1 — Bản ZIP Windows native (khuyên dùng, không cần cài thêm gì)
+1. Tải `ControlPhone-v3.x.y-win64.zip` ở mục [Releases](https://github.com/mahiepit/ControlPhone/releases).
 2. Giải nén ra thư mục bất kỳ.
-3. Nhấp đúp **`ControlPhone.bat`**.
+3. Nhấp đúp **`ControlPhone.exe`**.
 
-Bản ZIP đã có sẵn Node.js di động và scrcpy chính hãng.
+Bản ZIP (~15 MB) là ứng dụng Rust thuần chạy trực tiếp, đã kèm sẵn ADB và scrcpy/FFmpeg chính hãng.
 
-### Cách 2 — Chạy từ mã nguồn
-Yêu cầu: Windows 10/11, [Node.js 18+](https://nodejs.org), Microsoft Edge hoặc Google Chrome.
+### Cách 2 — Biên dịch từ mã nguồn Rust (bản 3.x) hoặc chạy bản Web (1.x)
+**Bản Rust 3.x** (yêu cầu Windows 10/11 64-bit, [Rust toolchain](https://rustup.rs) + Node.js để tải `vendor/scrcpy` lần đầu):
 ```bash
 git clone https://github.com/mahiepit/ControlPhone.git
 cd ControlPhone
+npm install && npm run setup
+npm run pack:rust
+```
+Gói phát hành hoàn chỉnh được xuất ra tại `dist/ControlPhone-v3.x.y-win64.zip`.
+
+**Bản Web 1.x** (yêu cầu Node.js 18+, Microsoft Edge hoặc Google Chrome):
+```bash
 npm install
 npm run setup
 npm start
 ```
-`npm run setup` tải scrcpy v5.0 từ trang phát hành chính thức trên GitHub và kiểm tra mã SHA-256. `ControlPhone.bat` tự làm tất cả các bước này.
+`npm run setup` tải scrcpy v5.0 từ trang phát hành chính thức trên GitHub và kiểm tra mã SHA-256.
 
 ### Trên mỗi điện thoại
 Android 5.0 trở lên (yêu cầu tối thiểu của scrcpy-server 5.0).

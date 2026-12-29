@@ -619,4 +619,6 @@ export default {
   "Đã nối {0} nhưng máy chưa sẵn sàng qua mạng — sẽ tự chuyển khi nhận được": "Mit {0} verbunden, aber das Gerät ist über das Netzwerk noch nicht bereit — es wechselt automatisch, sobald es bereit ist",
   "Đã bỏ qua: máy này vừa nhận lệnh đổi kết nối khác": "Übersprungen: Dieses Gerät hat gerade einen neueren Verbindungsbefehl erhalten",
   "{0} máy đang mất kết nối: không nhận được lệnh này": "{0} Geräte sind getrennt und haben diesen Befehl nicht erhalten",
+  "Dữ liệu hiện tại được sao lưu (.before-import-…).": "Die aktuellen Daten werden gesichert (.before-import-…).",
+  "Đã nhập dữ liệu từ bản cũ": "Daten aus der älteren Version importiert",
 };

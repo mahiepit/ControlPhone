@@ -9,7 +9,8 @@ vendor/
 node/
 dist/
 
-# bản native (C#)
+# bản native (Rust v3 + C# v2)
+rust/target/
 native/**/bin/
 native/**/obj/
 native/**/*.user

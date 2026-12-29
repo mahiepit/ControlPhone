@@ -1,4 +1,4 @@
-// Liệt kê câu tiếng Việt trong bản native (native/**/*.cs, *.xaml) còn thiếu trong public/js/lang/*.js
+// Liệt kê câu tiếng Việt trong bản native (rust/src/**/*.rs, native/**/*.cs, *.xaml) còn thiếu trong public/js/lang/*.js
 // Dùng: node tools/i18n-native.js [--json out.json]
 'use strict';
 const fs = require('fs');
@@ -8,11 +8,12 @@ const ROOT = path.join(__dirname, '..');
 const VI = /[ăâđêôơưàảãáạằẳẵắặầẩẫấậèẻẽéẹềểễếệìỉĩíịòỏõóọồổỗốộờởỡớợùủũúụừửữứựỳỷỹýỵ]/i;
 const keys = new Set();
 
-function walk(dir, out = []) {
+function walk(dir, extRe, out = []) {
+  if (!fs.existsSync(dir)) return out;
   for (const f of fs.readdirSync(dir, { withFileTypes: true })) {
-    if (['bin', 'obj', '.vs', 'CoreTest', 'keyboard'].includes(f.name)) continue; // CoreTest: chuỗi kiểm thử, không hiện cho người dùng
+    if (['bin', 'obj', '.vs', 'CoreTest', 'keyboard', 'target'].includes(f.name)) continue;
     const p = path.join(dir, f.name);
-    if (f.isDirectory()) walk(p, out); else if (/\.(cs|xaml)$/.test(f.name)) out.push(p);
+    if (f.isDirectory()) walk(p, extRe, out); else if (extRe.test(f.name)) out.push(p);
   }
   return out;
 }
@@ -21,7 +22,18 @@ function unescapeCs(s) {
   return s.replace(/\\(["\\nrt])/g, (m, c) => ({ n: '\n', r: '\r', t: '\t' }[c] || c));
 }
 
-for (const file of walk(path.join(ROOT, 'native'))) {
+for (const file of walk(path.join(ROOT, 'rust', 'src'), /\.rs$/)) {
+  const src = fs.readFileSync(file, 'utf8');
+  for (const m of src.matchAll(/\btr!\(\s*"((?:[^"\\]|\\.)*)"/g)) {
+    const v = unescapeCs(m[1]);
+    for (const line of v.split('\n')) {
+      const t = line.replace(/^• /, '').trim();
+      if (t && VI.test(t)) keys.add(t);
+    }
+  }
+}
+
+for (const file of walk(path.join(ROOT, 'native'), /\.(cs|xaml)$/)) {
   const src = fs.readFileSync(file, 'utf8');
   if (file.endsWith('.xaml')) {
     for (const m of src.matchAll(/\b(?:Text|Content|ToolTip|Tag|Title|Header)="([^"]*)"/g)) {

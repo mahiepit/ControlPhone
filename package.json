@@ -14,7 +14,8 @@
     "start": "node server/index.js --open",
     "setup": "node tools/setup.js",
     "i18n:check": "node tools/i18n-extract.js",
-    "pack": "node tools/pack.js"
+    "pack": "node tools/pack.js",
+    "pack:rust": "node tools/pack-rust.js"
   },
   "dependencies": {
     "ws": "^8.22.0"

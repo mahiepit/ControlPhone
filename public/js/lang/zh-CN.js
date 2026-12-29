@@ -619,4 +619,6 @@ export default {
   "Đã nối {0} nhưng máy chưa sẵn sàng qua mạng — sẽ tự chuyển khi nhận được": "已连接 {0}，但手机尚未通过网络就绪 — 就绪后会自动切换",
   "Đã bỏ qua: máy này vừa nhận lệnh đổi kết nối khác": "已跳过：此手机刚收到新的连接切换命令",
   "{0} máy đang mất kết nối: không nhận được lệnh này": "{0} 台设备已断开连接，未收到此命令",
+  "Dữ liệu hiện tại được sao lưu (.before-import-…).": "当前数据已备份（.before-import-…）。",
+  "Đã nhập dữ liệu từ bản cũ": "已从旧版本导入数据",
 };

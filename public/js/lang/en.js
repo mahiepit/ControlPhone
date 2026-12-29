@@ -619,4 +619,6 @@ export default {
   "Đã nối {0} nhưng máy chưa sẵn sàng qua mạng — sẽ tự chuyển khi nhận được": "Connected to {0}, but the phone is not ready over the network yet — it will switch by itself once it is",
   "Đã bỏ qua: máy này vừa nhận lệnh đổi kết nối khác": "Skipped: this phone just received a newer connection command",
   "{0} máy đang mất kết nối: không nhận được lệnh này": "{0} phones are disconnected and did not receive this command",
+  "Dữ liệu hiện tại được sao lưu (.before-import-…).": "The current data is backed up (.before-import-…).",
+  "Đã nhập dữ liệu từ bản cũ": "Imported data from the older version",
 };
