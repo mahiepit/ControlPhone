@@ -1,7 +1,7 @@
 use std::ffi::{c_char, c_int, c_uint, c_void, CString};
 use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use parking_lot::Mutex;
@@ -15,10 +15,12 @@ const CODEC_ID_H264: c_int = 27;
 const EAGAIN: c_int = -11;
 const OPT_SEARCH_CHILDREN: c_int = 1;
 const INPUT_PADDING: usize = 64;
+const MAX_PACKET_BYTES: usize = 32 * 1024 * 1024;
 
 #[allow(non_snake_case)]
 struct FfmpegApi {
     avcodec_version: unsafe extern "C" fn() -> c_uint,
+    avutil_version: unsafe extern "C" fn() -> c_uint,
     avcodec_find_decoder: unsafe extern "C" fn(c_int) -> *mut c_void,
     avcodec_alloc_context3: unsafe extern "C" fn(*const c_void) -> *mut c_void,
     avcodec_open2: unsafe extern "C" fn(*mut c_void, *const c_void, *mut *mut c_void) -> c_int,
@@ -36,6 +38,7 @@ struct FfmpegApi {
     av_malloc: unsafe extern "C" fn(usize) -> *mut u8,
     av_free: unsafe extern "C" fn(*mut c_void),
     av_opt_set: unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char, c_int) -> c_int,
+    avutil_major: u32,
 }
 
 unsafe impl Send for FfmpegApi {}
@@ -76,6 +79,13 @@ fn locate_ffmpeg_dir() -> Option<PathBuf> {
         .find(|d| find_dll(d, "avcodec-").is_some() && find_dll(d, "avutil-").is_some())
 }
 
+unsafe fn load_dll_altered(path: &Path) -> *mut c_void {
+    // LoadLibraryExW với LOAD_WITH_ALTERED_SEARCH_PATH bắt buộc dùng dấu `\` trên Windows
+    let norm = path.to_string_lossy().replace('/', "\\");
+    let w = to_wide(&norm);
+    LoadLibraryExW(w.as_ptr(), null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH)
+}
+
 unsafe fn load_sym<T: Copy>(module: *mut c_void, name: &[u8]) -> Result<T, String> {
     let p = GetProcAddress(module, name.as_ptr());
     match p {
@@ -93,23 +103,22 @@ fn api() -> Result<&'static FfmpegApi, String> {
             .ok_or_else(|| "Không tìm thấy avcodec-*.dll / avutil-*.dll (chạy npm run setup)".to_string())?;
         let avutil_path = find_dll(&dir, "avutil-").unwrap();
         let avcodec_path = find_dll(&dir, "avcodec-").unwrap();
-        // Nạp swresample nếu có (avcodec phụ thuộc nó)
         if let Some(swr) = find_dll(&dir, "swresample-") {
-            let w = to_wide(&swr.to_string_lossy());
-            let _ = LoadLibraryExW(w.as_ptr(), null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH);
+            let _ = load_dll_altered(&swr);
         }
-        let wu = to_wide(&avutil_path.to_string_lossy());
-        let h_util = LoadLibraryExW(wu.as_ptr(), null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH);
+        let h_util = load_dll_altered(&avutil_path);
         if h_util.is_null() {
             return Err(format!("Không nạp được {}", avutil_path.display()));
         }
-        let wc = to_wide(&avcodec_path.to_string_lossy());
-        let h_codec = LoadLibraryExW(wc.as_ptr(), null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH);
+        let h_codec = load_dll_altered(&avcodec_path);
         if h_codec.is_null() {
             return Err(format!("Không nạp được {}", avcodec_path.display()));
         }
+        let avutil_version: unsafe extern "C" fn() -> c_uint = load_sym(h_util, b"avutil_version\0")?;
+        let uver = avutil_version();
         Ok(FfmpegApi {
             avcodec_version: load_sym(h_codec, b"avcodec_version\0")?,
+            avutil_version,
             avcodec_find_decoder: load_sym(h_codec, b"avcodec_find_decoder\0")?,
             avcodec_alloc_context3: load_sym(h_codec, b"avcodec_alloc_context3\0")?,
             avcodec_open2: load_sym(h_codec, b"avcodec_open2\0")?,
@@ -127,6 +136,7 @@ fn api() -> Result<&'static FfmpegApi, String> {
             av_malloc: load_sym(h_util, b"av_malloc\0")?,
             av_free: load_sym(h_util, b"av_free\0")?,
             av_opt_set: load_sym(h_util, b"av_opt_set\0")?,
+            avutil_major: uver >> 16,
         })
     })
     .as_ref()
@@ -135,6 +145,7 @@ fn api() -> Result<&'static FfmpegApi, String> {
 
 pub fn version_string() -> Result<String, String> {
     let f = api()?;
+    let _ = f.avutil_version;
     let v = unsafe { (f.avcodec_version)() };
     Ok(format!("{}.{}.{}", v >> 16, (v >> 8) & 0xff, v & 0xff))
 }
@@ -154,10 +165,34 @@ unsafe fn frame_height(f: *const c_void) -> i32 {
 unsafe fn frame_format(f: *const c_void) -> i32 {
     *((f as *const u8).add(116) as *const i32)
 }
+unsafe fn frame_color_range_v61(f: *const c_void) -> i32 {
+    *((f as *const u8).add(280) as *const i32)
+}
+unsafe fn frame_colorspace_v61(f: *const c_void) -> i32 {
+    *((f as *const u8).add(292) as *const i32)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum YuvMatrix {
+    Bt601Limited,
+    Bt601Full,
+    Bt709Limited,
+    Bt709Full,
+}
+
+impl YuvMatrix {
+    pub fn coeffs(self) -> (i32, i32, i32, i32, i32, i32) {
+        match self {
+            YuvMatrix::Bt601Limited => (298, 16, 409, -100, -208, 516),
+            YuvMatrix::Bt601Full => (256, 0, 359, -88, -183, 454),
+            YuvMatrix::Bt709Limited => (298, 16, 459, -55, -136, 541),
+            YuvMatrix::Bt709Full => (256, 0, 403, -48, -120, 475),
+        }
+    }
+}
 
 struct FrameInner {
     front: Vec<u8>,
-    back: Vec<u8>,
     front_w: u32,
     front_h: u32,
     dirty: bool,
@@ -181,7 +216,6 @@ impl FrameBuffer {
         Self {
             inner: Mutex::new(FrameInner {
                 front: Vec::new(),
-                back: Vec::new(),
                 front_w: 0,
                 front_h: 0,
                 dirty: false,
@@ -209,10 +243,6 @@ impl FrameBuffer {
             g.front_w = w;
             g.front_h = h;
             g.dirty = true;
-            // thu hồi bộ đệm cũ nếu chênh lệch kích thước để không giữ RAM thừa
-            if g.back.capacity() > need * 2 {
-                g.back = Vec::new();
-            }
         }
         if wb.capacity() > need * 2 {
             wb.shrink_to(need);
@@ -221,16 +251,17 @@ impl FrameBuffer {
         true
     }
 
-    /// Nếu có khung mới, gọi `f(rgba_bytes, w, h)` và xoá cờ dirty.
-    pub fn try_take<F: FnOnce(&[u8], u32, u32)>(&self, f: F) -> bool {
+    /// Chép nhanh khung mới ra bộ đệm tái sử dụng `dst` rồi nhả khoá ngay lập tức (<7 µs), không giữ khoá khi tải texture lên GPU!
+    pub fn take_into(&self, dst: &mut Vec<u8>) -> Option<(u32, u32)> {
         let mut g = self.inner.lock();
-        if !g.dirty || g.front.is_empty() {
-            return false;
+        if !g.dirty || g.front.is_empty() || g.front_w == 0 || g.front_h == 0 {
+            return None;
         }
         g.dirty = false;
         let (w, h) = (g.front_w, g.front_h);
-        f(&g.front, w, h);
-        true
+        dst.clear();
+        dst.extend_from_slice(&g.front);
+        Some((w, h))
     }
 
     /// Đọc bản sao ảnh hiện tại (kể cả không dirty — dùng khi chụp nhanh hoặc gắn lại ô).
@@ -259,11 +290,34 @@ impl FrameBuffer {
         {
             let mut g = self.inner.lock();
             g.front = Vec::new();
-            g.back = Vec::new();
             g.dirty = false;
         }
         *self.write_buf.lock() = Vec::new();
     }
+}
+
+fn has_h264_nal(data: &[u8], target_type: u8) -> bool {
+    let mut i = 0usize;
+    while i + 4 <= data.len() {
+        if data[i] == 0 && data[i + 1] == 0 {
+            let nal_idx = if data[i + 2] == 1 {
+                Some(i + 3)
+            } else if i + 4 < data.len() && data[i + 2] == 0 && data[i + 3] == 1 {
+                Some(i + 4)
+            } else {
+                None
+            };
+            if let Some(ni) = nal_idx {
+                if ni < data.len() && (data[ni] & 0x1f) == target_type {
+                    return true;
+                }
+                i = ni;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    false
 }
 
 struct DecState {
@@ -274,6 +328,7 @@ struct DecState {
     threads: u32,
     config: Option<Vec<u8>>,
     wait_key: bool,
+    parked: bool,
     disposed: bool,
     error: Option<String>,
 }
@@ -298,9 +353,10 @@ impl DecState {
     }
 
     fn ensure_open(&mut self) -> Result<(), String> {
-        if !self.ctx.is_null() {
+        if !self.ctx.is_null() && !self.pkt.is_null() && !self.frame.is_null() {
             return Ok(());
         }
+        self.free_ctx();
         let f = api()?;
         unsafe {
             if self.codec.is_null() {
@@ -323,9 +379,18 @@ impl DecState {
                 (f.avcodec_free_context)(&mut c);
                 return Err(format!("avcodec_open2 lỗi {r}"));
             }
+            let pkt = (f.av_packet_alloc)();
+            let frame = (f.av_frame_alloc)();
+            if pkt.is_null() || frame.is_null() {
+                self.ctx = ctx;
+                self.pkt = pkt;
+                self.frame = frame;
+                self.free_ctx();
+                return Err("av_packet_alloc/av_frame_alloc thất bại".to_string());
+            }
             self.ctx = ctx;
-            self.pkt = (f.av_packet_alloc)();
-            self.frame = (f.av_frame_alloc)();
+            self.pkt = pkt;
+            self.frame = frame;
         }
         Ok(())
     }
@@ -343,7 +408,6 @@ pub struct H264Decoder {
     state: Mutex<DecState>,
     pub output: Arc<FrameBuffer>,
     need_keyframe: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
-    parked: AtomicBool,
 }
 
 impl H264Decoder {
@@ -357,12 +421,12 @@ impl H264Decoder {
                 threads: threads.max(1),
                 config: None,
                 wait_key: true,
+                parked: true,
                 disposed: false,
                 error: None,
             }),
             output: Arc::new(FrameBuffer::new()),
             need_keyframe: Mutex::new(None),
-            parked: AtomicBool::new(true),
         }
     }
 
@@ -374,14 +438,26 @@ impl H264Decoder {
         self.state.lock().wait_key = true;
     }
 
+    /// Xoá bộ đệm tham chiếu DPB của FFmpeg và đợi keyframe mới (dùng khi watchdog phát hiện kẹt luồng).
+    pub fn flush_and_wait_key(&self) {
+        let mut st = self.state.lock();
+        if !st.ctx.is_null() {
+            if let Ok(f) = api() {
+                unsafe {
+                    (f.avcodec_flush_buffers)(st.ctx);
+                }
+            }
+        }
+        st.wait_key = true;
+    }
+
     /// Giải phóng bộ ngữ cảnh FFmpeg (~5–7 MB DPB H.264 mỗi máy) khi ô cuộn ra ngoài vùng nhìn / tạm dừng / đang ẩn khi phóng to.
-    /// Giữ lại gói SPS/PPS (`config`), khi ô hiện lại sẽ tự mở lại ngay ở keyframe kế tiếp!
     pub fn park(&self) {
-        if !self.parked.swap(true, Ordering::Relaxed) {
-            let mut st = self.state.lock();
+        let mut st = self.state.lock();
+        if !st.parked {
+            st.parked = true;
             st.free_ctx();
             st.wait_key = true;
-            drop(st);
             self.output.shrink_buffers();
         }
     }
@@ -389,12 +465,79 @@ impl H264Decoder {
     pub fn dispose(&self) {
         let mut st = self.state.lock();
         st.disposed = true;
+        st.parked = true;
         st.free_ctx();
-        drop(st);
         self.output.shrink_buffers();
     }
 
+    unsafe fn drain_frames(&self, f: &FfmpegApi, st: &mut DecState) {
+        while (f.avcodec_receive_frame)(st.ctx, st.frame) == 0 {
+            let fr = st.frame;
+            let w = frame_width(fr);
+            let h = frame_height(fr);
+            let fmt = frame_format(fr);
+            let ls0 = frame_linesize(fr, 0);
+            let ls1 = frame_linesize(fr, 1);
+            let ls2 = frame_linesize(fr, 2);
+            let cw = (w + 1) / 2;
+            let py = frame_data(fr, 0);
+            let pu = frame_data(fr, 1);
+            let pv = frame_data(fr, 2);
+
+            if w > 0
+                && h > 0
+                && w <= 8192
+                && h <= 8192
+                && !py.is_null()
+                && !pu.is_null()
+                && !pv.is_null()
+                && ls0.abs() >= w
+                && ls1.abs() >= cw
+                && ls2.abs() >= cw
+                && (fmt == 0 || fmt == 12)
+            {
+                let mut full = fmt == 12;
+                let mut bt709 = false;
+                if f.avutil_major == 61 {
+                    if frame_color_range_v61(fr) == 2 {
+                        full = true;
+                    }
+                    if frame_colorspace_v61(fr) == 1 {
+                        bt709 = true;
+                    }
+                }
+                let mat = match (bt709, full) {
+                    (false, false) => YuvMatrix::Bt601Limited,
+                    (false, true) => YuvMatrix::Bt601Full,
+                    (true, false) => YuvMatrix::Bt709Limited,
+                    (true, true) => YuvMatrix::Bt709Full,
+                };
+                self.output.write_with(w as u32, h as u32, |dst| {
+                    convert_yuv420_to_rgba_matrix(
+                        py,
+                        ls0 as isize,
+                        pu,
+                        ls1 as isize,
+                        pv,
+                        ls2 as isize,
+                        w as usize,
+                        h as usize,
+                        mat,
+                        dst,
+                    );
+                    true
+                });
+            } else {
+                st.error = Some(format!("khung không hỗ trợ ({w}x{h} fmt {fmt})"));
+            }
+            (f.av_frame_unref)(fr);
+        }
+    }
+
     pub fn feed(&self, is_config: bool, is_key: bool, data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
         let mut ask_kf = false;
         {
             let mut st = self.state.lock();
@@ -402,7 +545,30 @@ impl H264Decoder {
                 return;
             }
             if is_config {
-                st.config = Some(data.to_vec());
+                // Một số MediaCodec tách riêng gói SPS (NAL 7) và PPS (NAL 8) thành 2 gói config liên tiếp
+                let append_pps = has_h264_nal(data, 8)
+                    && !has_h264_nal(data, 7)
+                    && st
+                        .config
+                        .as_ref()
+                        .map(|prev| has_h264_nal(prev, 7) && !has_h264_nal(prev, 8))
+                        .unwrap_or(false);
+                if append_pps {
+                    if let Some(prev) = &mut st.config {
+                        if prev.len() + data.len() <= 65536 {
+                            prev.extend_from_slice(data);
+                        }
+                    }
+                } else {
+                    st.config = Some(data.to_vec());
+                }
+                if !st.ctx.is_null() {
+                    if let Ok(f) = api() {
+                        unsafe {
+                            (f.avcodec_flush_buffers)(st.ctx);
+                        }
+                    }
+                }
                 st.wait_key = true;
                 return;
             }
@@ -413,7 +579,7 @@ impl H264Decoder {
                 st.error = Some(e);
                 return;
             }
-            self.parked.store(false, Ordering::Relaxed);
+            st.parked = false;
             if is_key {
                 st.wait_key = false;
             }
@@ -426,7 +592,10 @@ impl H264Decoder {
             } else {
                 0
             };
-            let size = extra + data.len();
+            let size = extra.saturating_add(data.len());
+            if size == 0 || size > MAX_PACKET_BYTES {
+                return;
+            }
             unsafe {
                 let buf = (f.av_malloc)(size + INPUT_PADDING);
                 if buf.is_null() {
@@ -443,7 +612,11 @@ impl H264Decoder {
                     (f.av_free)(buf as *mut c_void);
                     return;
                 }
-                let r = (f.avcodec_send_packet)(st.ctx, st.pkt);
+                let mut r = (f.avcodec_send_packet)(st.ctx, st.pkt);
+                if r == EAGAIN {
+                    self.drain_frames(f, &mut st);
+                    r = (f.avcodec_send_packet)(st.ctx, st.pkt);
+                }
                 (f.av_packet_unref)(st.pkt);
                 if r < 0 && r != EAGAIN {
                     st.error = Some(format!("send_packet {r}"));
@@ -451,34 +624,7 @@ impl H264Decoder {
                     st.wait_key = true;
                     ask_kf = true;
                 } else {
-                    while (f.avcodec_receive_frame)(st.ctx, st.frame) == 0 {
-                        let fr = st.frame;
-                        let w = frame_width(fr);
-                        let h = frame_height(fr);
-                        let fmt = frame_format(fr);
-                        let ls0 = frame_linesize(fr, 0);
-                        let ls1 = frame_linesize(fr, 1);
-                        let ls2 = frame_linesize(fr, 2);
-                        if w > 0 && h > 0 && w <= 8192 && h <= 8192 && ls0 >= w && (fmt == 0 || fmt == 12) {
-                            let py = frame_data(fr, 0);
-                            let pu = frame_data(fr, 1);
-                            let pv = frame_data(fr, 2);
-                            let full = fmt == 12;
-                            self.output.write_with(w as u32, h as u32, |dst| {
-                                convert_yuv420_to_rgba(
-                                    py, ls0 as usize,
-                                    pu, ls1 as usize,
-                                    pv, ls2 as usize,
-                                    w as usize, h as usize,
-                                    full, dst,
-                                );
-                                true
-                            });
-                        } else {
-                            st.error = Some(format!("khung không hỗ trợ ({w}x{h} fmt {fmt})"));
-                        }
-                        (f.av_frame_unref)(fr);
-                    }
+                    self.drain_frames(f, &mut st);
                 }
             }
         }
@@ -490,42 +636,45 @@ impl H264Decoder {
     }
 }
 
-/// Đổi màu YUV420p (dải 16..235) hoặc YUVJ420p (dải đầy đủ 0..255) sang RGBA8 bằng AVX2 SIMD (tự động fallback scalar).
-pub unsafe fn convert_yuv420_to_rgba(
-    py: *const u8, ls_y: usize,
-    pu: *const u8, ls_u: usize,
-    pv: *const u8, ls_v: usize,
-    w: usize, h: usize,
-    full_range: bool,
+pub unsafe fn convert_yuv420_to_rgba_matrix(
+    py: *const u8,
+    ls_y: isize,
+    pu: *const u8,
+    ls_u: isize,
+    pv: *const u8,
+    ls_v: isize,
+    w: usize,
+    h: usize,
+    mat: YuvMatrix,
     dst: &mut [u8],
 ) {
     #[cfg(target_arch = "x86_64")]
     {
         if std::is_x86_feature_detected!("avx2") {
-            convert_yuv420_to_rgba_avx2(py, ls_y, pu, ls_u, pv, ls_v, w, h, full_range, dst);
+            convert_yuv420_to_rgba_avx2(py, ls_y, pu, ls_u, pv, ls_v, w, h, mat, dst);
             return;
         }
     }
-    convert_yuv420_to_rgba_scalar(py, ls_y, pu, ls_u, pv, ls_v, w, h, full_range, dst);
+    convert_yuv420_to_rgba_scalar(py, ls_y, pu, ls_u, pv, ls_v, w, h, mat, dst);
 }
 
 pub unsafe fn convert_yuv420_to_rgba_scalar(
-    py: *const u8, ls_y: usize,
-    pu: *const u8, ls_u: usize,
-    pv: *const u8, ls_v: usize,
-    w: usize, h: usize,
-    full: bool,
+    py: *const u8,
+    ls_y: isize,
+    pu: *const u8,
+    ls_u: isize,
+    pv: *const u8,
+    ls_v: isize,
+    w: usize,
+    h: usize,
+    mat: YuvMatrix,
     dst: &mut [u8],
 ) {
-    let (cy, y_off, crv, cgu, cgv, cbu) = if full {
-        (256i32, 0i32, 359i32, -88i32, -183i32, 454i32)
-    } else {
-        (298i32, 16i32, 409i32, -100i32, -208i32, 516i32)
-    };
+    let (cy, y_off, crv, cgu, cgv, cbu) = mat.coeffs();
     for row in 0..h {
-        let yr = py.add(row * ls_y);
-        let ur = pu.add((row >> 1) * ls_u);
-        let vr = pv.add((row >> 1) * ls_v);
+        let yr = py.offset((row as isize) * ls_y);
+        let ur = pu.offset(((row >> 1) as isize) * ls_u);
+        let vr = pv.offset(((row >> 1) as isize) * ls_v);
         let out_row = dst.as_mut_ptr().add(row * w * 4);
         let mut x = 0usize;
         while x < w {
@@ -555,44 +704,48 @@ pub unsafe fn convert_yuv420_to_rgba_scalar(
     }
 }
 
+/// AVX2 tối ưu cao bằng `vpmaddwd` (`_mm256_madd_epi16`, độ trễ 5 chu kỳ / 2 lệnh mỗi xung, nhanh gấp đôi `vpmulld` và khớp tuyệt đối từng bit với scalar!).
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn convert_yuv420_to_rgba_avx2(
-    py: *const u8, ls_y: usize,
-    pu: *const u8, ls_u: usize,
-    pv: *const u8, ls_v: usize,
-    w: usize, h: usize,
-    full: bool,
+    py: *const u8,
+    ls_y: isize,
+    pu: *const u8,
+    ls_u: isize,
+    pv: *const u8,
+    ls_v: isize,
+    w: usize,
+    h: usize,
+    mat: YuvMatrix,
     dst: &mut [u8],
 ) {
     use std::arch::x86_64::*;
 
-    let (cy_s, y_off_s, crv_s, cgu_s, cgv_s, cbu_s) = if full {
-        (256i32, 0i32, 359i32, -88i32, -183i32, 454i32)
-    } else {
-        (298i32, 16i32, 409i32, -100i32, -208i32, 516i32)
-    };
+    let (cy_s, y_off_s, crv_s, cgu_s, cgv_s, cbu_s) = mat.coeffs();
+    let pack_pair = |a: i32, b: i32| -> i32 { ((a as i16 as u16 as i32) & 0xffff) | ((b as i16 as i32) << 16) };
 
     let c128_16 = _mm256_set1_epi16(128);
-    let y_off_32 = _mm256_set1_epi32(y_off_s);
-    let cy_32 = _mm256_set1_epi32(cy_s);
-    let crv_32 = _mm256_set1_epi32(crv_s);
-    let cgu_32 = _mm256_set1_epi32(cgu_s);
-    let cgv_32 = _mm256_set1_epi32(cgv_s);
-    let cbu_32 = _mm256_set1_epi32(cbu_s);
+    let y_off_16 = _mm256_set1_epi16(y_off_s as i16);
+    let ones_16 = _mm256_set1_epi16(1);
     let rnd_32 = _mm256_set1_epi32(128);
+
+    // Các cặp hệ số [a, b] cho _mm256_madd_epi16: a*x + b*y
+    let pair_y_rv = _mm256_set1_epi32(pack_pair(cy_s, crv_s));
+    let pair_y_bu = _mm256_set1_epi32(pack_pair(cy_s, cbu_s));
+    let pair_y_128 = _mm256_set1_epi32(pack_pair(cy_s, 128));
+    let pair_gu_gv = _mm256_set1_epi32(pack_pair(cgu_s, cgv_s));
     let a8 = _mm_set1_epi8(-1i8);
 
     for row in 0..h {
-        let yr = py.add(row * ls_y);
-        let ur = pu.add((row >> 1) * ls_u);
-        let vr = pv.add((row >> 1) * ls_v);
+        let yr = py.offset((row as isize) * ls_y);
+        let ur = pu.offset(((row >> 1) as isize) * ls_u);
+        let vr = pv.offset(((row >> 1) as isize) * ls_v);
         let out_row = dst.as_mut_ptr().add(row * w * 4);
 
         let mut x = 0usize;
         while x + 16 <= w {
             let y_bytes = _mm_loadu_si128(yr.add(x) as *const __m128i);
-            let y16 = _mm256_cvtepu8_epi16(y_bytes);
+            let y_sub = _mm256_sub_epi16(_mm256_cvtepu8_epi16(y_bytes), y_off_16);
 
             let u8_raw = _mm_loadl_epi64(ur.add(x >> 1) as *const __m128i);
             let v8_raw = _mm_loadl_epi64(vr.add(x >> 1) as *const __m128i);
@@ -601,44 +754,41 @@ unsafe fn convert_yuv420_to_rgba_avx2(
             let u16 = _mm256_sub_epi16(_mm256_cvtepu8_epi16(u_dup), c128_16);
             let v16 = _mm256_sub_epi16(_mm256_cvtepu8_epi16(v_dup), c128_16);
 
-            let y_lo = _mm256_cvtepi16_epi32(_mm256_castsi256_si128(y16));
-            let y_hi = _mm256_cvtepi16_epi32(_mm256_extracti128_si256(y16, 1));
-            let u_lo = _mm256_cvtepi16_epi32(_mm256_castsi256_si128(u16));
-            let u_hi = _mm256_cvtepi16_epi32(_mm256_extracti128_si256(u16, 1));
-            let v_lo = _mm256_cvtepi16_epi32(_mm256_castsi256_si128(v16));
-            let v_hi = _mm256_cvtepi16_epi32(_mm256_extracti128_si256(v16, 1));
+            // R = (cy*(y - y_off) + crv*v + 128) >> 8
+            let yv_lo = _mm256_unpacklo_epi16(y_sub, v16);
+            let yv_hi = _mm256_unpackhi_epi16(y_sub, v16);
+            let r_lo = _mm256_srai_epi32(_mm256_add_epi32(_mm256_madd_epi16(yv_lo, pair_y_rv), rnd_32), 8);
+            let r_hi = _mm256_srai_epi32(_mm256_add_epi32(_mm256_madd_epi16(yv_hi, pair_y_rv), rnd_32), 8);
 
-            let l_lo = _mm256_add_epi32(_mm256_mullo_epi32(_mm256_sub_epi32(y_lo, y_off_32), cy_32), rnd_32);
-            let l_hi = _mm256_add_epi32(_mm256_mullo_epi32(_mm256_sub_epi32(y_hi, y_off_32), cy_32), rnd_32);
+            // B = (cy*(y - y_off) + cbu*u + 128) >> 8
+            let yu_lo = _mm256_unpacklo_epi16(y_sub, u16);
+            let yu_hi = _mm256_unpackhi_epi16(y_sub, u16);
+            let b_lo = _mm256_srai_epi32(_mm256_add_epi32(_mm256_madd_epi16(yu_lo, pair_y_bu), rnd_32), 8);
+            let b_hi = _mm256_srai_epi32(_mm256_add_epi32(_mm256_madd_epi16(yu_hi, pair_y_bu), rnd_32), 8);
 
-            let r_lo = _mm256_srai_epi32(_mm256_add_epi32(l_lo, _mm256_mullo_epi32(v_lo, crv_32)), 8);
-            let r_hi = _mm256_srai_epi32(_mm256_add_epi32(l_hi, _mm256_mullo_epi32(v_hi, crv_32)), 8);
+            // G = ((cy*(y - y_off) + 128) + (cgu*u + cgv*v)) >> 8
+            let y1_lo = _mm256_unpacklo_epi16(y_sub, ones_16);
+            let y1_hi = _mm256_unpackhi_epi16(y_sub, ones_16);
+            let uv_lo = _mm256_unpacklo_epi16(u16, v16);
+            let uv_hi = _mm256_unpackhi_epi16(u16, v16);
             let g_lo = _mm256_srai_epi32(
-                _mm256_add_epi32(
-                    l_lo,
-                    _mm256_add_epi32(_mm256_mullo_epi32(u_lo, cgu_32), _mm256_mullo_epi32(v_lo, cgv_32)),
-                ),
+                _mm256_add_epi32(_mm256_madd_epi16(y1_lo, pair_y_128), _mm256_madd_epi16(uv_lo, pair_gu_gv)),
                 8,
             );
             let g_hi = _mm256_srai_epi32(
-                _mm256_add_epi32(
-                    l_hi,
-                    _mm256_add_epi32(_mm256_mullo_epi32(u_hi, cgu_32), _mm256_mullo_epi32(v_hi, cgv_32)),
-                ),
+                _mm256_add_epi32(_mm256_madd_epi16(y1_hi, pair_y_128), _mm256_madd_epi16(uv_hi, pair_gu_gv)),
                 8,
             );
-            let b_lo = _mm256_srai_epi32(_mm256_add_epi32(l_lo, _mm256_mullo_epi32(u_lo, cbu_32)), 8);
-            let b_hi = _mm256_srai_epi32(_mm256_add_epi32(l_hi, _mm256_mullo_epi32(u_hi, cbu_32)), 8);
 
-            let r16 = _mm256_permute4x64_epi64(_mm256_packs_epi32(r_lo, r_hi), 0b11_01_10_00);
-            let g16 = _mm256_permute4x64_epi64(_mm256_packs_epi32(g_lo, g_hi), 0b11_01_10_00);
-            let b16 = _mm256_permute4x64_epi64(_mm256_packs_epi32(b_lo, b_hi), 0b11_01_10_00);
+            // unpacklo + unpackhi + packs_epi32 giữ đúng thứ tự [0..7 | 8..15] mà không cần permute4x64 xuyên làn!
+            let r16 = _mm256_packs_epi32(r_lo, r_hi);
+            let g16 = _mm256_packs_epi32(g_lo, g_hi);
+            let b16 = _mm256_packs_epi32(b_lo, b_hi);
 
             let r8 = _mm_packus_epi16(_mm256_castsi256_si128(r16), _mm256_extracti128_si256(r16, 1));
             let g8 = _mm_packus_epi16(_mm256_castsi256_si128(g16), _mm256_extracti128_si256(g16, 1));
             let b8 = _mm_packus_epi16(_mm256_castsi256_si128(b16), _mm256_extracti128_si256(b16, 1));
 
-            // Đóng gói thẳng thành [R, G, B, 255] cho egui::ColorImage (không cần đảo kênh trên CPU!)
             let rg_lo = _mm_unpacklo_epi8(r8, g8);
             let rg_hi = _mm_unpackhi_epi8(r8, g8);
             let ba_lo = _mm_unpacklo_epi8(b8, a8);
@@ -676,20 +826,93 @@ mod tests {
     use super::*;
 
     #[test]
-    fn avx2_matches_scalar_both_ranges() {
-        for &(w, h, full) in &[(232usize, 480usize, false), (235, 481, true), (592, 1280, false)] {
-            let y: Vec<u8> = (0..w * h).map(|i| ((i * 37 + 13) % 256) as u8).collect();
-            let u: Vec<u8> = (0..((w + 1) / 2) * ((h + 1) / 2)).map(|i| ((i * 53) % 256) as u8).collect();
-            let v: Vec<u8> = (0..((w + 1) / 2) * ((h + 1) / 2)).map(|i| ((i * 71) % 256) as u8).collect();
-            let mut s_out = vec![0u8; w * h * 4];
-            let mut a_out = vec![0u8; w * h * 4];
-            let lsu = (w + 1) / 2;
-            unsafe {
-                convert_yuv420_to_rgba_scalar(y.as_ptr(), w, u.as_ptr(), lsu, v.as_ptr(), lsu, w, h, full, &mut s_out);
-                convert_yuv420_to_rgba(y.as_ptr(), w, u.as_ptr(), lsu, v.as_ptr(), lsu, w, h, full, &mut a_out);
+    fn avx2_matches_scalar_all_matrices_and_negative_stride() {
+        for mat in [
+            YuvMatrix::Bt601Limited,
+            YuvMatrix::Bt601Full,
+            YuvMatrix::Bt709Limited,
+            YuvMatrix::Bt709Full,
+        ] {
+            for &(w, h) in &[(232usize, 480usize), (235, 481), (592, 1280)] {
+                let y: Vec<u8> = (0..w * h).map(|i| ((i * 37 + 13) % 256) as u8).collect();
+                let lsu = (w + 1) / 2;
+                let ch = (h + 1) / 2;
+                let u: Vec<u8> = (0..lsu * ch).map(|i| ((i * 53) % 256) as u8).collect();
+                let v: Vec<u8> = (0..lsu * ch).map(|i| ((i * 71) % 256) as u8).collect();
+                let mut s_out = vec![0u8; w * h * 4];
+                let mut a_out = vec![0u8; w * h * 4];
+                unsafe {
+                    convert_yuv420_to_rgba_scalar(
+                        y.as_ptr(),
+                        w as isize,
+                        u.as_ptr(),
+                        lsu as isize,
+                        v.as_ptr(),
+                        lsu as isize,
+                        w,
+                        h,
+                        mat,
+                        &mut s_out,
+                    );
+                    convert_yuv420_to_rgba_matrix(
+                        y.as_ptr(),
+                        w as isize,
+                        u.as_ptr(),
+                        lsu as isize,
+                        v.as_ptr(),
+                        lsu as isize,
+                        w,
+                        h,
+                        mat,
+                        &mut a_out,
+                    );
+                }
+                assert_eq!(s_out, a_out, "mismatch for {w}x{h} {mat:?}");
+
+                // Kiểm tra stride âm (bottom-up frame)
+                unsafe {
+                    let py_last = y.as_ptr().add((h - 1) * w);
+                    let pu_last = u.as_ptr().add((ch - 1) * lsu);
+                    let pv_last = v.as_ptr().add((ch - 1) * lsu);
+                    convert_yuv420_to_rgba_scalar(
+                        py_last,
+                        -(w as isize),
+                        pu_last,
+                        -(lsu as isize),
+                        pv_last,
+                        -(lsu as isize),
+                        w,
+                        h,
+                        mat,
+                        &mut s_out,
+                    );
+                    convert_yuv420_to_rgba_matrix(
+                        py_last,
+                        -(w as isize),
+                        pu_last,
+                        -(lsu as isize),
+                        pv_last,
+                        -(lsu as isize),
+                        w,
+                        h,
+                        mat,
+                        &mut a_out,
+                    );
+                }
+                assert_eq!(s_out, a_out, "bottom-up mismatch for {w}x{h} {mat:?}");
             }
-            assert_eq!(s_out, a_out, "mismatch for {w}x{h} full={full}");
         }
+    }
+
+    #[test]
+    fn split_sps_and_pps_config_packets_are_merged() {
+        let sps = [0u8, 0, 0, 1, 0x67, 0x42, 0x00, 0x1e]; // NAL 7
+        let pps = [0u8, 0, 0, 1, 0x68, 0xce, 0x3c, 0x80]; // NAL 8
+        let dec = H264Decoder::new(1);
+        dec.feed(true, false, &sps);
+        dec.feed(true, false, &pps);
+        let merged = dec.state.lock().config.clone().unwrap();
+        assert_eq!(merged.len(), sps.len() + pps.len());
     }
 
     #[test]

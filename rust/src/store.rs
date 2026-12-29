@@ -2,13 +2,63 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::OnceLock;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use chrono::Local;
-use parking_lot::{Mutex, RwLock};
-use serde::{Deserialize, Serialize};
+use parking_lot::{Condvar, Mutex, RwLock};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::win32::base_dir;
+
+fn null_default<'de, D, T>(d: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(d)?.unwrap_or_default())
+}
+
+fn null_lan_ports<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    Ok(Option::<String>::deserialize(d)?
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "5555".to_string()))
+}
+
+fn null_prefer_transport<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    Ok(Option::<String>::deserialize(d)?
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "usb".to_string()))
+}
+
+fn null_sort<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    Ok(Option::<String>::deserialize(d)?
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "num".to_string()))
+}
+
+fn null_filter<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    Ok(Option::<String>::deserialize(d)?
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "all".to_string()))
+}
+
+fn null_theme<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    Ok(Option::<String>::deserialize(d)?
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "dark".to_string()))
+}
+
+fn null_push_dir<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    Ok(Option::<String>::deserialize(d)?
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "/sdcard/Download/".to_string()))
+}
+
+fn null_files_path<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    Ok(Option::<String>::deserialize(d)?
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "/sdcard/".to_string()))
+}
 
 fn default_thumb_max_size() -> u32 { 480 }
 fn default_thumb_bit_rate() -> u32 { 600_000 }
@@ -38,13 +88,13 @@ pub struct Settings {
     pub thumb_bit_rate: u32,
     #[serde(default = "default_thumb_fps")]
     pub thumb_fps: u32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub software_encoder: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub rev: i32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub lan_auto: bool,
-    #[serde(default = "default_lan_ports")]
+    #[serde(default = "default_lan_ports", deserialize_with = "null_lan_ports")]
     pub lan_ports: String,
     #[serde(default = "default_true")]
     pub focus_viewer: bool,
@@ -58,11 +108,11 @@ pub struct Settings {
     pub power_on_connect: bool,
     #[serde(default = "default_true")]
     pub screen_off_on_connect: bool,
-    #[serde(default = "default_prefer_transport")]
+    #[serde(default = "default_prefer_transport", deserialize_with = "null_prefer_transport")]
     pub prefer_transport: String,
     #[serde(default = "default_true")]
     pub auto_reconnect_wifi: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub kill_adb_on_exit: bool,
     #[serde(default = "default_true")]
     pub auto_persist_key: bool,
@@ -70,7 +120,7 @@ pub struct Settings {
     pub max_parallel_start: usize,
     #[serde(default = "default_max_parallel_jobs")]
     pub max_parallel_jobs: usize,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub screenshot_dir: String,
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_json::Value>,
@@ -107,11 +157,11 @@ impl Default for Settings {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DeviceMeta {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub label: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub num: i32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub groups: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub android_id: Option<String>,
@@ -121,15 +171,15 @@ pub struct DeviceMeta {
     pub wifi: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prefer: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub paused: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub key_pushed: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub xwdb: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub lan_ready: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub pc_keyboard: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prev_ime: Option<String>,
@@ -140,19 +190,19 @@ pub struct DeviceMeta {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StoreState {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub settings: Settings,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub devices: BTreeMap<String, DeviceMeta>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub groups: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub wifi_history: Vec<String>,
     #[serde(default = "default_next_num")]
     pub next_num: i32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub solo: Option<Vec<String>>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub dup_serials: Vec<String>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_json::Value>,
@@ -178,32 +228,34 @@ impl Default for StoreState {
 pub struct UiPrefs {
     #[serde(default = "default_tile_w")]
     pub tile_w: f32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub tile_w_before_solo: f32,
-    #[serde(default = "default_sort")]
+    #[serde(default = "default_sort", deserialize_with = "null_sort")]
     pub sort: String,
-    #[serde(default = "default_filter")]
+    #[serde(default = "default_filter", deserialize_with = "null_filter")]
     pub filter: String,
-    #[serde(default = "default_theme")]
+    #[serde(default = "default_theme", deserialize_with = "null_theme")]
     pub theme: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub lang: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub sync_off: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub hide_offline: bool,
     #[serde(default = "default_true")]
     pub sidebar: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub shell_hist: Vec<String>,
-    #[serde(default = "default_push_dir")]
+    #[serde(default = "default_push_dir", deserialize_with = "null_push_dir")]
     pub push_dir: String,
-    #[serde(default = "default_files_path")]
+    #[serde(default = "default_files_path", deserialize_with = "null_files_path")]
     pub files_path: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub selected: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     pub last_single: String,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
 }
 
 impl Default for UiPrefs {
@@ -223,8 +275,15 @@ impl Default for UiPrefs {
             files_path: "/sdcard/".to_string(),
             selected: Vec::new(),
             last_single: String::new(),
+            extra: BTreeMap::new(),
         }
     }
+}
+
+#[derive(Default)]
+struct SaveSchedule {
+    cfg_due: Option<(Instant, u8)>,
+    ui_due: Option<(Instant, u8)>,
 }
 
 pub struct StoreManager {
@@ -240,6 +299,9 @@ pub struct StoreManager {
     write_gate: Mutex<()>,
     save_seq: AtomicU64,
     ui_seq: AtomicU64,
+    sched: Mutex<SaveSchedule>,
+    sched_cv: Condvar,
+    worker_started: AtomicBool,
 }
 
 static STORE: OnceLock<StoreManager> = OnceLock::new();
@@ -283,6 +345,9 @@ impl StoreManager {
             write_gate: Mutex::new(()),
             save_seq: AtomicU64::new(0),
             ui_seq: AtomicU64::new(0),
+            sched: Mutex::new(SaveSchedule::default()),
+            sched_cv: Condvar::new(),
+            worker_started: AtomicBool::new(false),
         }
     }
 
@@ -291,6 +356,9 @@ impl StoreManager {
         self.ui_blocked.store(true, Ordering::SeqCst);
         self.save_seq.fetch_add(1, Ordering::SeqCst);
         self.ui_seq.fetch_add(1, Ordering::SeqCst);
+        let mut s = self.sched.lock();
+        s.cfg_due = None;
+        s.ui_due = None;
     }
 
     fn read_with_retry(path: &Path) -> Result<Option<String>, std::io::Error> {
@@ -317,21 +385,19 @@ impl StoreManager {
 
         let mut loaded = StoreState::default();
         match Self::read_with_retry(&self.config_path) {
-            Ok(Some(json)) => {
-                match serde_json::from_str::<StoreState>(&json) {
-                    Ok(st) => loaded = st,
-                    Err(e) => {
-                        self.save_blocked.store(true, Ordering::SeqCst);
-                        *self.load_error.write() = Some(e.to_string());
-                        let bak = format!(
-                            "{}.unreadable-{}",
-                            self.config_path.display(),
-                            Local::now().format("%Y%m%d-%H%M%S")
-                        );
-                        let _ = std::fs::write(bak, json);
-                    }
+            Ok(Some(json)) => match serde_json::from_str::<StoreState>(&json) {
+                Ok(st) => loaded = st,
+                Err(e) => {
+                    self.save_blocked.store(true, Ordering::SeqCst);
+                    *self.load_error.write() = Some(e.to_string());
+                    let bak = format!(
+                        "{}.unreadable-{}",
+                        self.config_path.display(),
+                        Local::now().format("%Y%m%d-%H%M%S")
+                    );
+                    let _ = std::fs::write(bak, json);
                 }
-            }
+            },
             Ok(None) => {}
             Err(e) => {
                 self.save_blocked.store(true, Ordering::SeqCst);
@@ -375,6 +441,57 @@ impl StoreManager {
         *self.ui.write() = ui_prefs;
     }
 
+    // ---- Các hàm đọc siêu nhẹ 0-clone phục vụ vòng lặp vẽ 60fps trên dàn 200 máy ----
+
+    pub fn num_of(&self, hw_id: &str) -> Option<i32> {
+        self.state.read().devices.get(hw_id).map(|m| m.num)
+    }
+
+    pub fn paused_of(&self, hw_id: &str) -> bool {
+        self.state
+            .read()
+            .devices
+            .get(hw_id)
+            .map(|m| m.paused)
+            .unwrap_or(false)
+    }
+
+    pub fn pc_kbd_of(&self, hw_id: &str) -> bool {
+        self.state
+            .read()
+            .devices
+            .get(hw_id)
+            .map(|m| m.pc_keyboard)
+            .unwrap_or(false)
+    }
+
+    pub fn label_str_of(&self, hw_id: &str) -> String {
+        self.state
+            .read()
+            .devices
+            .get(hw_id)
+            .map(|m| m.label.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn groups_of(&self, hw_id: &str) -> Vec<String> {
+        self.state
+            .read()
+            .devices
+            .get(hw_id)
+            .map(|m| m.groups.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn in_group(&self, hw_id: &str, grp: &str) -> bool {
+        self.state
+            .read()
+            .devices
+            .get(hw_id)
+            .map(|m| m.groups.iter().any(|g| g == grp))
+            .unwrap_or(false)
+    }
+
     pub fn meta(&self, hw_id: &str) -> DeviceMeta {
         {
             let r = self.state.read();
@@ -410,16 +527,78 @@ impl StoreManager {
         self.save();
     }
 
+    fn ensure_worker(global: &'static StoreManager) {
+        if global.worker_started.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let _ = std::thread::Builder::new()
+            .name("cp-store-writer".to_string())
+            .spawn(move || loop {
+                let mut do_cfg: Option<u8> = None;
+                let mut do_ui: Option<u8> = None;
+                {
+                    let mut s = global.sched.lock();
+                    loop {
+                        let now = Instant::now();
+                        if let Some((due, tries)) = s.cfg_due {
+                            if now >= due {
+                                do_cfg = Some(tries);
+                                s.cfg_due = None;
+                            }
+                        }
+                        if let Some((due, tries)) = s.ui_due {
+                            if now >= due {
+                                do_ui = Some(tries);
+                                s.ui_due = None;
+                            }
+                        }
+                        if do_cfg.is_some() || do_ui.is_some() {
+                            break;
+                        }
+                        let next_due = match (s.cfg_due, s.ui_due) {
+                            (Some((a, _)), Some((b, _))) => Some(a.min(b)),
+                            (Some((a, _)), None) => Some(a),
+                            (None, Some((b, _))) => Some(b),
+                            (None, None) => None,
+                        };
+                        match next_due {
+                            Some(target) => {
+                                let wait = target.saturating_duration_since(now);
+                                global.sched_cv.wait_for(&mut s, wait);
+                            }
+                            None => {
+                                global.sched_cv.wait(&mut s);
+                            }
+                        }
+                    }
+                }
+                if let Some(tries) = do_cfg {
+                    if !global.flush_core() && tries < 5 && !global.save_blocked.load(Ordering::SeqCst) {
+                        let mut s = global.sched.lock();
+                        if s.cfg_due.is_none() {
+                            s.cfg_due = Some((Instant::now() + Duration::from_secs(2), tries + 1));
+                        }
+                    }
+                }
+                if let Some(tries) = do_ui {
+                    if !global.flush_ui_core() && tries < 5 && !global.ui_blocked.load(Ordering::SeqCst) {
+                        let mut s = global.sched.lock();
+                        if s.ui_due.is_none() {
+                            s.ui_due = Some((Instant::now() + Duration::from_secs(2), tries + 1));
+                        }
+                    }
+                }
+            });
+    }
+
     pub fn save(&self) {
         if let Some(global) = STORE.get() {
             if std::ptr::eq(self, global) {
-                let seq = global.save_seq.fetch_add(1, Ordering::Relaxed) + 1;
-                std::thread::spawn(move || {
-                    std::thread::sleep(Duration::from_millis(300));
-                    if global.save_seq.load(Ordering::Relaxed) == seq {
-                        global.flush();
-                    }
-                });
+                Self::ensure_worker(global);
+                global.save_seq.fetch_add(1, Ordering::Relaxed);
+                let mut s = global.sched.lock();
+                s.cfg_due = Some((Instant::now() + Duration::from_millis(300), 0));
+                global.sched_cv.notify_one();
                 return;
             }
         }
@@ -429,13 +608,11 @@ impl StoreManager {
     pub fn save_ui(&self) {
         if let Some(global) = STORE.get() {
             if std::ptr::eq(self, global) {
-                let seq = global.ui_seq.fetch_add(1, Ordering::Relaxed) + 1;
-                std::thread::spawn(move || {
-                    std::thread::sleep(Duration::from_millis(450));
-                    if global.ui_seq.load(Ordering::Relaxed) == seq {
-                        global.flush_ui();
-                    }
-                });
+                Self::ensure_worker(global);
+                global.ui_seq.fetch_add(1, Ordering::Relaxed);
+                let mut s = global.sched.lock();
+                s.ui_due = Some((Instant::now() + Duration::from_millis(450), 0));
+                global.sched_cv.notify_one();
                 return;
             }
         }
@@ -443,18 +620,22 @@ impl StoreManager {
     }
 
     pub fn flush(&self) {
+        let _ = self.flush_core();
+    }
+
+    fn flush_core(&self) -> bool {
         if self.save_blocked.load(Ordering::SeqCst) {
-            return;
+            return true;
         }
         let _g = self.write_gate.lock();
         if self.save_blocked.load(Ordering::SeqCst) {
-            return;
+            return true;
         }
         let json = {
             let r = self.state.read();
             match serde_json::to_string_pretty(&*r) {
                 Ok(j) => j,
-                Err(_) => return,
+                Err(_) => return false,
             }
         };
         if self.config_path.exists() {
@@ -465,22 +646,29 @@ impl StoreManager {
             let bak = format!("{}.bak", self.config_path.display());
             let _ = std::fs::copy(&self.config_path, bak);
         }
-        let _ = Self::write_atomic(&self.data_dir, &self.config_path, &json);
+        Self::write_atomic(&self.data_dir, &self.config_path, &json)
     }
 
     pub fn flush_ui(&self) {
+        let _ = self.flush_ui_core();
+    }
+
+    fn flush_ui_core(&self) -> bool {
         if self.ui_blocked.load(Ordering::SeqCst) {
-            return;
+            return true;
         }
         let _g = self.write_gate.lock();
+        if self.ui_blocked.load(Ordering::SeqCst) {
+            return true;
+        }
         let json = {
             let r = self.ui.read();
             match serde_json::to_string_pretty(&*r) {
                 Ok(j) => j,
-                Err(_) => return,
+                Err(_) => return false,
             }
         };
-        let _ = Self::write_atomic(&self.data_dir, &self.ui_path, &json);
+        Self::write_atomic(&self.data_dir, &self.ui_path, &json)
     }
 
     fn write_atomic(dir: &Path, file: &Path, json: &str) -> bool {
@@ -514,18 +702,31 @@ fn norm_path(p: &Path) -> String {
         .to_ascii_lowercase()
 }
 
-pub fn find_previous_data(exe_dir: Option<&Path>, own_data_dir: Option<&Path>, user_folders: bool) -> Vec<ImportCandidate> {
+pub fn find_previous_data(
+    exe_dir: Option<&Path>,
+    own_data_dir: Option<&Path>,
+    user_folders: bool,
+) -> Vec<ImportCandidate> {
     let own = norm_path(own_data_dir.unwrap_or(&store().data_dir));
     let mut found: BTreeMap<String, ImportCandidate> = BTreeMap::new();
     let exe = exe_dir.map(|p| p.to_path_buf()).unwrap_or_else(base_dir);
 
-    for root in [exe.parent(), exe.parent().and_then(|p| p.parent())].into_iter().flatten() {
+    for root in [exe.parent(), exe.parent().and_then(|p| p.parent())]
+        .into_iter()
+        .flatten()
+    {
         scan_for_data(root, false, &own, &mut found);
     }
     if user_folders {
         if let Ok(home) = std::env::var("USERPROFILE") {
             let hp = PathBuf::from(home);
-            for sub in ["Downloads", "Desktop", "Documents"] {
+            for sub in [
+                "Downloads",
+                "Desktop",
+                "Documents",
+                "OneDrive\\Desktop",
+                "OneDrive\\Documents",
+            ] {
                 let r = hp.join(sub);
                 if r.exists() {
                     scan_for_data(&r, true, &own, &mut found);
@@ -538,7 +739,12 @@ pub fn find_previous_data(exe_dir: Option<&Path>, own_data_dir: Option<&Path>, u
     list
 }
 
-fn scan_for_data(root: &Path, name_filter: bool, own: &str, found: &mut BTreeMap<String, ImportCandidate>) {
+fn scan_for_data(
+    root: &Path,
+    name_filter: bool,
+    own: &str,
+    found: &mut BTreeMap<String, ImportCandidate>,
+) {
     let mut try_dir = |dir: &Path| {
         let data = dir.join("data");
         let cfg = data.join("config.json");
@@ -549,8 +755,12 @@ fn scan_for_data(root: &Path, name_filter: bool, own: &str, found: &mut BTreeMap
         if key == own || found.contains_key(&key) {
             return;
         }
-        let Ok(raw) = std::fs::read_to_string(&cfg) else { return };
-        let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else { return };
+        let Ok(raw) = std::fs::read_to_string(&cfg) else {
+            return;
+        };
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            return;
+        };
         let phones = val
             .get("devices")
             .and_then(|d| d.as_object())
@@ -577,7 +787,9 @@ fn scan_for_data(root: &Path, name_filter: bool, own: &str, found: &mut BTreeMap
     if !name_filter {
         try_dir(root);
     }
-    let Ok(entries) = std::fs::read_dir(root) else { return };
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
     for x in entries.flatten().take(300) {
         let xp = x.path();
         if !xp.is_dir() {
@@ -605,7 +817,15 @@ fn scan_for_data(root: &Path, name_filter: bool, own: &str, found: &mut BTreeMap
     }
 }
 
-pub fn import_previous_data(from_data_dir: &Path, to_data_dir: Option<&Path>) -> Result<(), String> {
+pub fn import_previous_data(
+    from_data_dir: &Path,
+    to_data_dir: Option<&Path>,
+) -> Result<(), String> {
+    let _gate = if to_data_dir.is_none() {
+        Some(store().write_gate.lock())
+    } else {
+        None
+    };
     let to = to_data_dir.unwrap_or(&store().data_dir);
     std::fs::create_dir_all(to).map_err(|e| e.to_string())?;
     let stamp = Local::now().format("%Y%m%d-%H%M%S").to_string();
@@ -640,16 +860,45 @@ mod tests {
         let mgr = StoreManager::new(tmp.clone());
         mgr.load();
         assert!(mgr.load_error.read().is_some());
-        let _ = mgr.state.write().devices.insert("new".to_string(), DeviceMeta::default());
+        let _ = mgr
+            .state
+            .write()
+            .devices
+            .insert("new".to_string(), DeviceMeta::default());
         mgr.flush();
         assert_eq!(std::fs::read_to_string(&cfg).unwrap(), broken);
         let unreadables: Vec<_> = std::fs::read_dir(&tmp)
             .unwrap()
             .flatten()
-            .filter(|e| e.file_name().to_string_lossy().starts_with("config.json.unreadable-"))
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("config.json.unreadable-")
+            })
             .collect();
         assert_eq!(unreadables.len(), 1);
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn explicit_json_nulls_deserialize_cleanly() {
+        let raw = r#"{
+            "settings": { "lanPorts": null, "screenshotDir": null, "preferTransport": null },
+            "devices": { "d1": { "label": null, "num": 9, "groups": null } },
+            "groups": null,
+            "wifiHistory": null,
+            "dupSerials": null
+        }"#;
+        let st: StoreState = serde_json::from_str(raw).expect("nulls must deserialize");
+        assert_eq!(st.settings.lan_ports, "5555");
+        assert_eq!(st.settings.prefer_transport, "usb");
+        assert_eq!(st.devices["d1"].num, 9);
+        assert!(st.devices["d1"].groups.is_empty());
+
+        let ui_raw = r#"{ "lang": null, "shellHist": null, "selected": null, "lastSingle": null, "futureKey": 123 }"#;
+        let ui: UiPrefs = serde_json::from_str(ui_raw).expect("ui nulls must deserialize");
+        assert_eq!(ui.sort, "num");
+        assert!(ui.extra.contains_key("futureKey"));
     }
 
     #[test]
@@ -659,9 +908,9 @@ mod tests {
         std::fs::create_dir_all(&tmp).unwrap();
         let mgr = StoreManager::new(tmp.clone());
         mgr.load();
-        mgr.flush(); // tạo config.json lần đầu
+        mgr.flush();
         mgr.state.write().next_num = 5;
-        mgr.flush(); // tạo .bak + .session.bak
+        mgr.flush();
         assert!(tmp.join("config.json.bak").exists());
         assert!(tmp.join("config.json.session.bak").exists());
         let _ = std::fs::remove_dir_all(&tmp);
@@ -669,23 +918,28 @@ mod tests {
 
     #[test]
     fn find_and_import_previous_data_roundtrip() {
-        let root = std::env::temp_dir().join(format!("cp-rust-import-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
+        let outer = std::env::temp_dir().join(format!("cp-rust-import-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&outer);
+        let root = outer.join("workspace");
         let old_app = root.join("ControlPhone-v2.2.7-win64").join("data");
-        let new_exe = root.join("ControlPhone-v3.0.0-win64");
+        let new_exe = root.join("ControlPhone-v3.0.1-win64");
         let new_data = new_exe.join("data");
         std::fs::create_dir_all(&old_app).unwrap();
         std::fs::create_dir_all(&new_data).unwrap();
 
         std::fs::write(
             old_app.join("config.json"),
-            r#"{"devices":{"R58M1":{"num":1,"name":"Máy 1"},"R58M2":{"num":2,"name":"Máy 2"}},"groups":["Farm A"],"nextNum":3}"#,
+            r#"{"devices":{"R58M1":{"num":1,"label":"Máy 1"},"R58M2":{"num":2,"label":"Máy 2"}},"groups":["Farm A"],"nextNum":3}"#,
         )
         .unwrap();
-        std::fs::write(old_app.join("native-ui.json"), r#"{"theme":"light","tileW":210}"#).unwrap();
+        std::fs::write(
+            old_app.join("native-ui.json"),
+            r#"{"theme":"light","tileW":210}"#,
+        )
+        .unwrap();
         std::fs::write(new_data.join("config.json"), r#"{"devices":{}}"#).unwrap();
 
-        let found = find_previous_data(Some(&new_data), Some(&new_exe), false);
+        let found = find_previous_data(Some(&new_exe), Some(&new_data), false);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].phones, 2);
 
@@ -698,9 +952,33 @@ mod tests {
         let before_baks: Vec<_> = std::fs::read_dir(&new_data)
             .unwrap()
             .flatten()
-            .filter(|e| e.file_name().to_string_lossy().starts_with("config.json.before-import-"))
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("config.json.before-import-")
+            })
             .collect();
         assert_eq!(before_baks.len(), 1);
-        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outer);
+    }
+
+    #[test]
+    fn real_production_config_parses_cleanly_readonly() {
+        let prod_cfg = PathBuf::from(r"d:\ControlPhone\data\config.json");
+        if prod_cfg.exists() {
+            let raw = std::fs::read_to_string(&prod_cfg).expect("read prod config.json");
+            let st: StoreState = serde_json::from_str(&raw).expect("parse prod config.json");
+            assert!(!st.devices.is_empty());
+            let round = serde_json::to_string(&st).expect("serialize prod config.json");
+            let st2: StoreState = serde_json::from_str(&round).expect("roundtrip prod config.json");
+            assert_eq!(st.devices.len(), st2.devices.len());
+        }
+        let prod_ui = PathBuf::from(r"d:\ControlPhone\data\native-ui.json");
+        if prod_ui.exists() {
+            let raw = std::fs::read_to_string(&prod_ui).expect("read prod native-ui.json");
+            let ui: UiPrefs = serde_json::from_str(&raw).expect("parse prod native-ui.json");
+            let round = serde_json::to_string(&ui).expect("serialize prod native-ui.json");
+            let _ui2: UiPrefs = serde_json::from_str(&round).expect("roundtrip prod native-ui.json");
+        }
     }
 }

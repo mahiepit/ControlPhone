@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -8,6 +9,7 @@ use chrono::Local;
 use parking_lot::Mutex;
 use regex::Regex;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::task::AbortHandle;
 
 use crate::adb;
 use crate::recovery::{self, RecoverySession};
@@ -15,9 +17,11 @@ use crate::scrcpy::{key, msg, ScrcpySession};
 use crate::store::store;
 use crate::win32::find_asset;
 
-/// Giữ 1 chỗ trong Semaphore nhưng tự động nhả sau `max_ms` để máy/cáp bị treo không làm nghẽn cả dàn 100 máy!
+/// Giữ 1 chỗ trong Semaphore nhưng tự động nhả sau `max_ms` để máy/cáp bị treo không làm nghẽn cả dàn 100 máy;
+/// tự huỷ timer ngay khi xong sớm để không tích luỹ task ngủ trong Tokio!
 pub struct TimedSlot {
     permit: Arc<Mutex<Option<OwnedSemaphorePermit>>>,
+    abort: AbortHandle,
 }
 
 impl TimedSlot {
@@ -25,14 +29,18 @@ impl TimedSlot {
         let p = sem.clone().acquire_owned().await.ok()?;
         let holder = Arc::new(Mutex::new(Some(p)));
         let h2 = holder.clone();
-        tokio::spawn(async move {
+        let jh = tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(max_ms)).await;
             let _ = h2.lock().take();
         });
-        Some(Self { permit: holder })
+        Some(Self {
+            permit: holder,
+            abort: jh.abort_handle(),
+        })
     }
 
     pub fn release(&self) {
+        self.abort.abort();
         let _ = self.permit.lock().take();
     }
 }
@@ -78,6 +86,15 @@ const AUTOBOOT_SCRIPT: &str = concat!(
 static AUTOBOOT_DONE: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 static AUTOBOOT_RUNNING: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
 
+struct AutobootRunGuard(String);
+impl Drop for AutobootRunGuard {
+    fn drop(&mut self) {
+        if let Some(m) = AUTOBOOT_RUNNING.get() {
+            m.lock().remove(&self.0);
+        }
+    }
+}
+
 pub fn autoboot_applies(root: bool, sdk: i32) -> bool {
     root && sdk >= 24
 }
@@ -101,6 +118,7 @@ pub async fn autoboot_ensure(id: &str, addr: &str) -> (bool, String) {
             return (false, "đang cài".to_string());
         }
     }
+    let _run_guard = AutobootRunGuard(id.to_string());
 
     let b64 = base64::engine::general_purpose::STANDARD;
     let cmd = format!(
@@ -113,11 +131,6 @@ pub async fn autoboot_ensure(id: &str, addr: &str) -> (bool, String) {
     let o = adb::shell(addr, &cmd, 30_000)
         .await
         .unwrap_or_else(|e| format!("FAIL: {e}"));
-
-    AUTOBOOT_RUNNING
-        .get_or_init(|| Mutex::new(HashSet::new()))
-        .lock()
-        .remove(id);
 
     let line = o
         .lines()
@@ -210,7 +223,7 @@ pub async fn pckbd_enable(addr: &str) -> (bool, String, Option<String>) {
     (
         true,
         "Đã tắt bàn phím điện thoại — chỉ nhập từ PC".to_string(),
-        if prev == PC_KBD_IME || prev.is_empty() {
+        if prev == PC_KBD_IME || prev.is_empty() || prev == "null" {
             None
         } else {
             Some(prev)
@@ -228,7 +241,7 @@ pub async fn pckbd_disable(addr: &str, prev: Option<&str>) -> (bool, String) {
         .filter(|l| !l.is_empty() && l != PC_KBD_IME)
         .collect();
     let target = prev
-        .filter(|p| !p.is_empty() && *p != "null")
+        .filter(|p| !p.is_empty() && *p != "null" && *p != PC_KBD_IME)
         .map(|s| s.to_string())
         .or_else(|| {
             enabled
@@ -240,10 +253,11 @@ pub async fn pckbd_disable(addr: &str, prev: Option<&str>) -> (bool, String) {
     let Some(target) = target else {
         return (false, "Không có bàn phím nào khác đang bật".to_string());
     };
+    let q_target = adb::shell_quote(&target);
     if !enabled.contains(&target) {
-        let _ = adb::shell(addr, &format!("ime enable {target} 2>&1"), 15_000).await;
+        let _ = adb::shell(addr, &format!("ime enable {q_target} 2>&1"), 15_000).await;
     }
-    let _ = adb::shell(addr, &format!("ime set {target} 2>&1"), 15_000).await;
+    let _ = adb::shell(addr, &format!("ime set {q_target} 2>&1"), 15_000).await;
     let _ = adb::shell(addr, &format!("ime disable {PC_KBD_IME} 2>&1"), 15_000).await;
     let now = pckbd_current_ime(addr).await;
     if now == target {
@@ -260,6 +274,8 @@ pub async fn pckbd_ensure(addr: &str) {
 }
 
 // ==================== APK BUNDLE (.apks / .xapk / .apkm + OBB) ====================
+
+static BUNDLE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub struct ApkBundle {
     pub apks: Vec<PathBuf>,
@@ -285,27 +301,45 @@ impl ApkBundle {
     pub fn extract(file: &Path) -> Result<Arc<Self>, String> {
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
+            .map(|d| d.as_millis())
             .unwrap_or(0);
+        let seq = BUNDLE_SEQ.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir()
             .join("ControlPhone-apk")
-            .join(format!("{}-{stamp}", std::process::id()));
+            .join(format!("{}-{stamp}-{seq}", std::process::id()));
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
 
+        let res = Self::extract_into(file, &dir);
+        match res {
+            Ok((apks, obbs)) => Ok(Arc::new(Self { apks, obbs, dir })),
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&dir);
+                Err(e)
+            }
+        }
+    }
+
+    fn extract_into(
+        file: &Path,
+        dir: &Path,
+    ) -> Result<(Vec<PathBuf>, Vec<(PathBuf, String)>), String> {
         let f = std::fs::File::open(file).map_err(|e| e.to_string())?;
         let mut zip = zip::ZipArchive::new(f).map_err(|e| format!("Tệp gói lỗi: {e}"))?;
 
         let has_toc = (0..zip.len()).any(|i| {
             zip.by_index(i)
                 .ok()
-                .map(|e| e.name().ends_with("toc.pb"))
+                .map(|e| e.name().trim_start_matches(['/', '\\']) == "toc.pb")
                 .unwrap_or(false)
         });
 
+        static PKG_RE: OnceLock<Regex> = OnceLock::new();
+        static FILE_RE: OnceLock<Regex> = OnceLock::new();
+        let pkg_re = PKG_RE.get_or_init(|| Regex::new(r"^[A-Za-z]\w*(\.\w+)+$").unwrap());
+        let file_re = FILE_RE.get_or_init(|| Regex::new(r"^[\w.\-]+$").unwrap());
+
         let mut apks = Vec::new();
         let mut obbs = Vec::new();
-        let pkg_re = Regex::new(r"^[A-Za-z]\w*(\.\w+)+$").unwrap();
-        let file_re = Regex::new(r"^[\w.\-]+$").unwrap();
         let mut n = 0usize;
 
         for i in 0..zip.len() {
@@ -317,11 +351,11 @@ impl ApkBundle {
             let base = full_name.rsplit('/').next().unwrap_or(&full_name).to_string();
             let lower = base.to_ascii_lowercase();
 
-            if lower.ends_with(".apk") {
+            if lower.ends_with(".apk") && base.len() > 4 {
                 if has_toc && lower != "universal.apk" {
                     continue;
                 }
-                let stem = base.trim_end_matches(".apk").trim_end_matches(".APK");
+                let stem = &base[..base.len() - 4];
                 let local = dir.join(format!("{n:02}_{}.apk", safe_name(stem)));
                 n += 1;
                 let mut out = std::fs::File::create(&local).map_err(|e| e.to_string())?;
@@ -332,7 +366,11 @@ impl ApkBundle {
                 }
             } else if lower.ends_with(".obb") {
                 let parts: Vec<&str> = full_name.split('/').collect();
-                let pkg = if parts.len() >= 2 { parts[parts.len() - 2] } else { "" };
+                let pkg = if parts.len() >= 2 {
+                    parts[parts.len() - 2]
+                } else {
+                    ""
+                };
                 if !pkg_re.is_match(pkg) || !file_re.is_match(&base) {
                     continue;
                 }
@@ -345,13 +383,12 @@ impl ApkBundle {
         }
 
         if apks.is_empty() {
-            let _ = std::fs::remove_dir_all(&dir);
             return Err(
                 "Gói này không có APK cài được cho mọi máy (hãy dùng bản .apk, .xapk hoặc .apks xuất từ SAI)"
                     .to_string(),
             );
         }
-        Ok(Arc::new(Self { apks, obbs, dir }))
+        Ok((apks, obbs))
     }
 }
 
@@ -361,29 +398,47 @@ impl Drop for ApkBundle {
     }
 }
 
-// ==================== PHONE CONTROL (thao tác có tên) ====================
+// ==================== THAO TÁC NHANH TRÊN PHIÊN SCRCPY / RECOVERY ====================
 
 pub fn act_on_session(s: &Arc<ScrcpySession>, name: &str) {
     match name {
         "home" => s.key_press(key::HOME, 0),
         "back" => s.key_press(key::BACK, 0),
         "recents" => s.key_press(key::APP_SWITCH, 0),
-        "menu" => s.key_press(key::MENU, 0),
         "power" => s.key_press(key::POWER, 0),
-        "volup" => s.key_press(key::VOLUME_UP, 0),
-        "voldown" => s.key_press(key::VOLUME_DOWN, 0),
-        "mute" => s.key_press(164, 0),
         "wake" => s.key_press(key::WAKEUP, 0),
         "sleep" => s.key_press(key::SLEEP, 0),
+        "volup" => s.key_press(key::VOLUME_UP, 0),
+        "voldown" => s.key_press(key::VOLUME_DOWN, 0),
+        "menu" => s.key_press(key::MENU, 0),
         "enter" => s.key_press(key::ENTER, 0),
-        "notif" => { s.send(msg::empty(msg::EXPAND_NOTIFICATION_PANEL)); }
-        "quick" => { s.send(msg::empty(msg::EXPAND_SETTINGS_PANEL)); }
-        "collapse" => { s.send(msg::empty(msg::COLLAPSE_PANELS)); }
-        "rotate" => { s.send(msg::empty(msg::ROTATE_DEVICE)); }
-        "screenoff" => { s.send(msg::display_power(false)); }
-        "screenon" => { s.send(msg::display_power(true)); }
-        "copy" => { s.send(msg::get_clipboard(1)); }
-        "getclip" => { s.send(msg::get_clipboard(0)); }
+        "notif" => {
+            s.send(msg::empty(msg::EXPAND_NOTIFICATION_PANEL));
+        }
+        "qs" => {
+            s.send(msg::empty(msg::EXPAND_SETTINGS_PANEL));
+        }
+        "collapse" => {
+            s.send(msg::empty(msg::COLLAPSE_PANELS));
+        }
+        "rotate" => {
+            s.send(msg::empty(msg::ROTATE_DEVICE));
+        }
+        "screenoff" => {
+            s.send(msg::display_power(false));
+        }
+        "screenon" => {
+            s.send(msg::display_power(true));
+        }
+        "copy" => {
+            s.send(msg::get_clipboard(1));
+        }
+        "cut" => {
+            s.send(msg::get_clipboard(2));
+        }
+        "getclip" => {
+            s.send(msg::get_clipboard(0));
+        }
         "unlock" => {
             let s2 = s.clone();
             tokio::spawn(async move {
@@ -393,7 +448,11 @@ pub fn act_on_session(s: &Arc<ScrcpySession>, name: &str) {
                 for i in 1..=8 {
                     tokio::time::sleep(Duration::from_millis(16)).await;
                     let y = 0.85 - 0.55 * (i as f64) / 8.0;
-                    let act = if i == 8 { msg::ACTION_UP } else { msg::ACTION_MOVE };
+                    let act = if i == 8 {
+                        msg::ACTION_UP
+                    } else {
+                        msg::ACTION_MOVE
+                    };
                     s2.touch(act, 0.5, y, msg::POINTER_ID_GENERIC_FINGER);
                 }
             });
@@ -432,17 +491,20 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
 
-        // 1) .xapk với 2 split APK + 1 OBB hợp lệ + 1 OBB sai package (phải bỏ qua)
         let xapk_path = tmp.join("game.xapk");
         {
             let f = std::fs::File::create(&xapk_path).unwrap();
             let mut zw = zip::ZipWriter::new(f);
             let opts = zip::write::SimpleFileOptions::default();
-            zw.start_file("base.apk", opts).unwrap();
+            zw.start_file("base.Apk", opts).unwrap();
             zw.write_all(b"PK_BASE").unwrap();
             zw.start_file("config.arm64_v8a.apk", opts).unwrap();
             zw.write_all(b"PK_ARM64").unwrap();
-            zw.start_file("Android/obb/com.demo.game/main.1.com.demo.game.obb", opts).unwrap();
+            zw.start_file(
+                "Android/obb/com.demo.game/main.1.com.demo.game.obb",
+                opts,
+            )
+            .unwrap();
             zw.write_all(b"OBB_DATA").unwrap();
             zw.start_file("Android/obb/..evil/bad.obb", opts).unwrap();
             zw.write_all(b"BAD").unwrap();
@@ -460,9 +522,11 @@ mod tests {
             extracted_dir = b.dir.clone();
             assert!(extracted_dir.exists());
         }
-        assert!(!extracted_dir.exists(), "temp bundle dir must be removed on Drop");
+        assert!(
+            !extracted_dir.exists(),
+            "temp bundle dir must be removed on Drop"
+        );
 
-        // 2) .apks từ bundletool có toc.pb -> chỉ lấy universal.apk
         let apks_path = tmp.join("bundletool.apks");
         {
             let f = std::fs::File::create(&apks_path).unwrap();
@@ -478,7 +542,11 @@ mod tests {
         }
         let b2 = ApkBundle::extract(&apks_path).unwrap();
         assert_eq!(b2.apks.len(), 1);
-        assert!(b2.apks[0].file_name().unwrap().to_string_lossy().contains("universal"));
+        assert!(b2.apks[0]
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .contains("universal"));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

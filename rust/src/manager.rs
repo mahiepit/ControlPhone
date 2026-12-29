@@ -146,29 +146,31 @@ impl PhoneDevice {
     }
 
     pub fn num(&self) -> i32 {
-        if self.pending { 0 } else { self.meta().num }
+        if self.pending {
+            0
+        } else {
+            store().num_of(&self.id).unwrap_or_else(|| self.meta().num)
+        }
     }
 
     pub fn label(&self) -> String {
-        if self.pending { String::new() } else { self.meta().label }
+        if self.pending {
+            String::new()
+        } else {
+            store().label_str_of(&self.id)
+        }
     }
 
     pub fn groups(&self) -> Vec<String> {
-        if self.pending { Vec::new() } else { self.meta().groups }
+        if self.pending {
+            Vec::new()
+        } else {
+            store().groups_of(&self.id)
+        }
     }
 
     pub fn paused(&self) -> bool {
-        if self.pending {
-            false
-        } else {
-            store()
-                .state
-                .read()
-                .devices
-                .get(&self.id)
-                .map(|m| m.paused)
-                .unwrap_or(false)
-        }
+        !self.pending && store().paused_of(&self.id)
     }
 
     pub fn solo_hidden(&self) -> bool {
@@ -184,7 +186,7 @@ impl PhoneDevice {
     }
 
     pub fn pc_keyboard_on(&self) -> bool {
-        !self.pending && self.meta().pc_keyboard
+        !self.pending && store().pc_kbd_of(&self.id)
     }
 
     pub fn zoomed(&self) -> bool {
@@ -235,6 +237,14 @@ impl PhoneDevice {
 
     pub fn control_session(&self) -> Option<Arc<ScrcpySession>> {
         let g = self.inner.read();
+        // Khi đang phóng to (hq_refs > 0), ưu tiên phiên HQ vì luồng HQ có video=true nên luôn cập nhật đúng kích thước xoay ngang/dọc!
+        if self.hq_refs.load(Ordering::Relaxed) > 0 {
+            if let Some(h) = &g.hq {
+                if h.is_running() {
+                    return Some(h.clone());
+                }
+            }
+        }
         if let Some(t) = &g.thumb {
             if t.is_running() {
                 return Some(t.clone());
@@ -347,10 +357,23 @@ impl PhoneDevice {
 
     pub fn dispose_decoders(&self) {
         self.boost_ready.store(false, Ordering::Release);
-        let mut g = self.inner.write();
-        if let Some(d) = g.thumb_decoder.take() { d.dispose(); }
-        if let Some(d) = g.hq_decoder.take() { d.dispose(); }
-        if let Some(d) = g.boost_decoder.take() { d.dispose(); }
+        let (td, hd, bd) = {
+            let mut g = self.inner.write();
+            (
+                g.thumb_decoder.take(),
+                g.hq_decoder.take(),
+                g.boost_decoder.take(),
+            )
+        };
+        if let Some(d) = td {
+            d.dispose();
+        }
+        if let Some(d) = hd {
+            d.dispose();
+        }
+        if let Some(d) = bd {
+            d.dispose();
+        }
     }
 }
 
@@ -388,7 +411,9 @@ pub struct DeviceManager {
     inner: RwLock<ManagerInner>,
     pub single_addr: RwLock<Option<String>>,
     pub live: AtomicBool,
+    pub minimized: AtomicBool,
     pub stopping: AtomicBool,
+    started: AtomicBool,
     key_checked: Mutex<HashSet<String>>,
     healing: Mutex<HashSet<String>>,
     probe_limiter: Arc<Semaphore>,
@@ -430,7 +455,9 @@ impl DeviceManager {
             }),
             single_addr: RwLock::new(single_addr),
             live: AtomicBool::new(true),
+            minimized: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
+            started: AtomicBool::new(false),
             key_checked: Mutex::new(HashSet::new()),
             healing: Mutex::new(HashSet::new()),
             probe_limiter: Arc::new(Semaphore::new(8)),
@@ -492,7 +519,14 @@ impl DeviceManager {
         *self.start_limiter.write() = Arc::new(Semaphore::new(mps));
     }
 
+    pub fn is_started(&self) -> bool {
+        self.started.load(Ordering::Acquire)
+    }
+
     pub fn start(self: &Arc<Self>) {
+        if self.started.swap(true, Ordering::SeqCst) {
+            return;
+        }
         let stop = Arc::new(AtomicBool::new(false));
         let me = self.clone();
         let stop_track = stop.clone();
@@ -518,7 +552,7 @@ impl DeviceManager {
             .await;
         });
 
-        // Hẹn giờ 20 giây: cập nhật pin/IP, tự cấp quyền xwdb, dọn đường mạng chết, tự nối lại WiFi & OTG/LAN
+        // Hẹn giờ 20 giây: cập nhật pin/IP, tự cấp quyền xwdb, dọn đường mạng chết, dọn cache backoff, tự nối lại WiFi & OTG/LAN
         {
             let me = self.clone();
             tokio::spawn(async move {
@@ -529,13 +563,18 @@ impl DeviceManager {
                     if me.stopping.load(Ordering::Relaxed) {
                         break;
                     }
+                    me.prune_stale_maps();
                     me.refresh_all_info();
                     me.heal_unauthorized();
                     me.drop_dead_net_transports();
                     let m1 = me.clone();
-                    tokio::spawn(async move { m1.auto_reconnect_wifi().await; });
+                    tokio::spawn(async move {
+                        m1.auto_reconnect_wifi().await;
+                    });
                     let m2 = me.clone();
-                    tokio::spawn(async move { m2.lan_discover().await; });
+                    tokio::spawn(async move {
+                        m2.lan_discover().await;
+                    });
                 }
             });
         }
@@ -552,28 +591,43 @@ impl DeviceManager {
         }
     }
 
+    fn prune_stale_maps(&self) {
+        let now = now_ms();
+        let mut g = self.inner.write();
+        g.wifi_backoff
+            .retain(|_, (_, next)| now < next.saturating_add(900_000));
+        g.lan_backoff
+            .retain(|_, (_, next)| now < next.saturating_add(900_000));
+        g.last_heal
+            .retain(|_, &mut ts| now.saturating_sub(ts) < 900_000);
+    }
+
     pub fn set_single_mode(self: &Arc<Self>, single: Option<String>) {
-        // Đóng toàn bộ phiên hiện tại và chạy lại theo chế độ mới ngay trong tiến trình!
-        {
+        // BẮT BUỘC nhả khoá write của `self.inner` trước khi đóng phiên để `on_thumb_ended`/`on_recovery_ended` không bị deadlock RwLock!
+        let devs = {
             let mut g = self.inner.write();
-            let devs = g.devices.clone();
-            g.devices.clear();
+            let devs = std::mem::take(&mut g.devices);
             g.by_id.clear();
             g.serial_to_id.clear();
             g.serial_states.clear();
             g.probing.clear();
             g.probe_errors.clear();
             g.recovery_addrs.clear();
-            for d in devs {
-                self.stop_sessions_on(&d);
-                let rec = d.inner.write().recovery.take();
-                if let Some(r) = rec { r.dispose(); }
-                d.dispose_decoders();
+            devs
+        };
+        for d in devs {
+            self.stop_sessions_on(&d);
+            let rec = d.inner.write().recovery.take();
+            if let Some(r) = rec {
+                r.dispose();
             }
+            d.dispose_decoders();
         }
         *self.single_addr.write() = single;
         let last = self.inner.read().last_track.clone();
-        self.on_track(last);
+        if !last.is_empty() {
+            self.on_track(last);
+        }
         self.repaint();
     }
 
@@ -707,6 +761,8 @@ impl DeviceManager {
                 }
             }
 
+            g.probe_errors
+                .retain(|k, _| seen.get(k).map(|s| s.as_str()) == Some("device"));
             g.serial_states.retain(|k, _| seen.contains_key(k));
             for (k, v) in seen {
                 g.serial_states.insert(k, v);
@@ -1137,9 +1193,26 @@ impl DeviceManager {
 
         if t_type == "usb" {
             let (usb, tid) = adb::split_addr(addr);
+            let known_cloned = !aid12.is_empty() && {
+                let p = format!("{usb}#");
+                store()
+                    .state
+                    .read()
+                    .devices
+                    .keys()
+                    .any(|k| k.starts_with(&p))
+            };
             let id = match tid {
+                None if known_cloned => format!("{usb}#{aid12}"),
                 None => usb.to_string(),
-                Some(t) => format!("{usb}#{}", if !aid12.is_empty() { aid12.clone() } else { format!("t{t}") }),
+                Some(t) => format!(
+                    "{usb}#{}",
+                    if !aid12.is_empty() {
+                        aid12.clone()
+                    } else {
+                        format!("t{t}")
+                    }
+                ),
             };
             self.migrate_old_entries(&id, usb, serialno, aid, &aid12);
             let _ = store().meta(&id);
@@ -1155,7 +1228,22 @@ impl DeviceManager {
 
         let st = store().state.read();
         if !usb_sn.is_empty() {
+            if !aid12.is_empty() {
+                let exact = format!("{usb_sn}#{aid12}");
+                if st.devices.contains_key(&exact) {
+                    return exact;
+                }
+            }
             let prefix = format!("{usb_sn}#");
+            if !aid.is_empty() {
+                if let Some((k, _)) = st
+                    .devices
+                    .iter()
+                    .find(|(k, m)| k.starts_with(&prefix) && m.android_id.as_deref() == Some(aid))
+                {
+                    return k.clone();
+                }
+            }
             if let Some(k) = st.devices.keys().find(|k| k.starts_with(&prefix)) {
                 return k.clone();
             }
@@ -1196,17 +1284,35 @@ impl DeviceManager {
             .devices
             .iter()
             .filter(|(k, m)| {
-                k.as_str() != id
-                    && !active_ids.contains(*k)
-                    && (k.starts_with(&p_hash)
-                        || k.starts_with(&p_tilde)
-                        || (!serialno.is_empty() && !aid12.is_empty() && k.as_str() == sn_aid)
-                        || (!serialno.is_empty()
-                            && k.as_str() == serialno
-                            && serialno != usb
-                            && (m.android_id.as_deref().unwrap_or("").is_empty()
-                                || m.android_id.as_deref() == Some(aid)))
-                        || (!aid.is_empty() && k.as_str() == aid_key))
+                if k.as_str() == id || active_ids.contains(*k) {
+                    return false;
+                }
+                // Không bao giờ gộp/xoá mục của một điện thoại vật lý KHÁC đang dùng chung serial USB nhân bản!
+                if !aid.is_empty() {
+                    if let Some(other_aid) = m.android_id.as_deref() {
+                        if !other_aid.is_empty() && other_aid != aid {
+                            return false;
+                        }
+                    }
+                }
+                let is_same_usb_legacy = if let Some(suf) = k
+                    .strip_prefix(&p_hash)
+                    .or_else(|| k.strip_prefix(&p_tilde))
+                {
+                    let is_temp_tid =
+                        suf.starts_with('t') && suf[1..].bytes().all(|b| b.is_ascii_digit());
+                    is_temp_tid || aid12.is_empty() || suf == aid12
+                } else {
+                    false
+                };
+                is_same_usb_legacy
+                    || (!serialno.is_empty() && !aid12.is_empty() && k.as_str() == sn_aid)
+                    || (!serialno.is_empty()
+                        && k.as_str() == serialno
+                        && serialno != usb
+                        && (m.android_id.as_deref().unwrap_or("").is_empty()
+                            || m.android_id.as_deref() == Some(aid)))
+                    || (!aid.is_empty() && k.as_str() == aid_key)
             })
             .map(|(k, m)| (k.clone(), m.clone()))
             .collect();
@@ -1498,28 +1604,44 @@ impl DeviceManager {
             let mgr_end = self.clone();
             let slot_end = sess_slot.clone();
 
+            let d_vis = d.clone();
+            let mgr_vis = self.clone();
+            let dec_vis = dec.clone();
+
             ScrcpySession::new(
                 addr,
                 opts,
                 ScrcpyCallbacks {
+                    should_decode: Some(Box::new(move |is_cfg| {
+                        if is_cfg
+                            || (d_vis.visible.load(Ordering::Relaxed)
+                                && mgr_vis.live.load(Ordering::Relaxed)
+                                && !mgr_vis.minimized.load(Ordering::Relaxed))
+                        {
+                            true
+                        } else {
+                            dec_vis.park();
+                            false
+                        }
+                    })),
                     on_packet: Some(Box::new(move |is_cfg, is_key, data| {
                         let is_current = {
                             let cur = d_pkt.inner.read().thumb.as_ref().map(Arc::as_ptr);
-                            let me = slot_pkt.lock().as_ref().and_then(|w| w.upgrade()).map(|a| Arc::as_ptr(&a));
+                            let me = slot_pkt
+                                .lock()
+                                .as_ref()
+                                .and_then(|w| w.upgrade())
+                                .map(|a| Arc::as_ptr(&a));
                             cur.is_some() && cur == me
                         };
                         if !is_current {
                             return;
                         }
-                        if is_cfg || (d_pkt.visible.load(Ordering::Relaxed) && mgr_pkt.live.load(Ordering::Relaxed)) {
-                            let prev_frames = dec_pkt.output.frame_count();
-                            dec_pkt.feed(is_cfg, is_key, data);
-                            if dec_pkt.output.frame_count() > prev_frames {
-                                d_pkt.has_frame.store(true, Ordering::Relaxed);
-                                mgr_pkt.repaint();
-                            }
-                        } else {
-                            dec_pkt.park();
+                        let prev_frames = dec_pkt.output.frame_count();
+                        dec_pkt.feed(is_cfg, is_key, data);
+                        if dec_pkt.output.frame_count() > prev_frames {
+                            d_pkt.has_frame.store(true, Ordering::Relaxed);
+                            mgr_pkt.repaint();
                         }
                     })),
                     on_size: Some(Box::new(move |w, h| {
@@ -1578,8 +1700,9 @@ impl DeviceManager {
                             di.last_start_error.clear();
                             prev_to_dispose = di.prev_thumb.take();
                             if !sess.options.video && d2.video_w.load(Ordering::Relaxed) == 0 {
-                                d2.video_w.store(sess.width.load(Ordering::Relaxed), Ordering::Relaxed);
-                                d2.video_h.store(sess.height.load(Ordering::Relaxed), Ordering::Relaxed);
+                                let (sw, sh) = sess.dimensions();
+                                d2.video_w.store(sw, Ordering::Relaxed);
+                                d2.video_h.store(sh, Ordering::Relaxed);
                             }
                         }
                     }
@@ -1601,11 +1724,13 @@ impl DeviceManager {
                 Err(e) => {
                     scrcpy::forget_pushed(&sess.addr);
                     let mut current = false;
+                    let mut prev_to_dispose: Option<Arc<ScrcpySession>> = None;
                     let learned = Self::learn_from_failure(&d2, &sess, &e);
                     {
                         let mut di = d2.inner.write();
                         if di.thumb.as_ref().map(|x| Arc::ptr_eq(x, &sess)).unwrap_or(false) {
                             current = true;
+                            prev_to_dispose = di.prev_thumb.take();
                             if learned {
                                 di.restart_delay_ms = 300;
                             } else {
@@ -1618,6 +1743,9 @@ impl DeviceManager {
                                 }
                             }
                         }
+                    }
+                    if let Some(p) = prev_to_dispose {
+                        p.dispose();
                     }
                     if current {
                         me.on_thumb_ended(&d2, &sess, &e);
@@ -1643,7 +1771,7 @@ impl DeviceManager {
         }
         let di = d.inner.read();
         let entry = format!(
-            "===== {} · ControlPhone 3.0.0 (Rust) · {} {} · Android {} (SDK {}) · lần lỗi liên tiếp: {}\nLỗi: {error}\n{}\n\n",
+            "===== {} · ControlPhone 3.0.1 (Rust) · {} {} · Android {} (SDK {}) · lần lỗi liên tiếp: {}\nLỗi: {error}\n{}\n\n",
             Local::now().format("%Y-%m-%d %H:%M:%S"),
             di.manufacturer,
             di.model,
@@ -1661,14 +1789,17 @@ impl DeviceManager {
     }
 
     fn on_thumb_ended(self: &Arc<Self>, d: &Arc<PhoneDevice>, sess: &Arc<ScrcpySession>, reason: &str) {
-        let learned = {
-            let is_cur = d.inner.read().thumb.as_ref().map(|x| Arc::ptr_eq(x, sess)).unwrap_or(false);
-            if is_cur {
-                Self::learn_from_failure(d, sess, reason)
-            } else {
-                false
-            }
-        };
+        let is_cur_fast = d
+            .inner
+            .read()
+            .thumb
+            .as_ref()
+            .map(|x| Arc::ptr_eq(x, sess))
+            .unwrap_or(false);
+        if !is_cur_fast {
+            return;
+        }
+        let learned = Self::learn_from_failure(d, sess, reason);
 
         let mut schedule: Option<(u64, u64)> = None;
         {
@@ -1762,14 +1893,31 @@ impl DeviceManager {
             let mgr_end = self.clone();
             let slot_end = sess_slot.clone();
 
+            let mgr_vis = self.clone();
+            let dec_vis = dec.clone();
+            let d_sz = d.clone();
+            let mgr_sz = self.clone();
+
             ScrcpySession::new(
                 addr,
                 opts,
                 ScrcpyCallbacks {
+                    should_decode: Some(Box::new(move |is_cfg| {
+                        if is_cfg || !mgr_vis.minimized.load(Ordering::Relaxed) {
+                            true
+                        } else {
+                            dec_vis.resume();
+                            false
+                        }
+                    })),
                     on_packet: Some(Box::new(move |is_cfg, is_key, data| {
                         let is_current = {
                             let cur = d_pkt.inner.read().hq.as_ref().map(Arc::as_ptr);
-                            let me = slot_pkt.lock().as_ref().and_then(|w| w.upgrade()).map(|a| Arc::as_ptr(&a));
+                            let me = slot_pkt
+                                .lock()
+                                .as_ref()
+                                .and_then(|w| w.upgrade())
+                                .map(|a| Arc::as_ptr(&a));
                             cur.is_some() && cur == me
                         };
                         if is_current {
@@ -1780,7 +1928,14 @@ impl DeviceManager {
                             }
                         }
                     })),
-                    on_size: None,
+                    on_size: Some(Box::new(move |w, h| {
+                        d_sz.video_w.store(w, Ordering::Relaxed);
+                        d_sz.video_h.store(h, Ordering::Relaxed);
+                        if let Some(t) = d_sz.inner.read().thumb.as_ref() {
+                            t.set_dimensions(w, h);
+                        }
+                        mgr_sz.repaint();
+                    })),
                     on_clipboard: Some(Box::new(move |txt| {
                         if let Some(cb) = mgr_clip.on_clipboard.lock().as_ref() {
                             cb(txt);
@@ -1790,26 +1945,37 @@ impl DeviceManager {
                         let Some(me) = slot_end.lock().as_ref().and_then(|w| w.upgrade()) else {
                             return;
                         };
-                        let is_cur = {
+                        let (is_cur, act_addr) = {
                             let mut di = d_end.inner.write();
                             if di.hq.as_ref().map(|x| Arc::ptr_eq(x, &me)).unwrap_or(false) {
                                 di.hq = None;
-                                true
+                                (true, di.active_addr.clone())
                             } else {
-                                false
+                                (false, None)
                             }
                         };
                         if !is_cur {
                             return;
                         }
+                        let still_attached = act_addr
+                            .as_ref()
+                            .map(|a| mgr_end.inner.read().serial_to_id.contains_key(a))
+                            .unwrap_or(false);
                         let learned = Self::learn_from_failure(&d_end, &me, &reason);
-                        let retry = d_end.hq_refs.load(Ordering::Relaxed) > 0
+                        let retry = still_attached
+                            && !mgr_end.stopping.load(Ordering::Relaxed)
+                            && d_end.hq_refs.load(Ordering::Relaxed) > 0
                             && d_end.inner.read().hq_fails < 3;
                         if retry {
                             let m2 = mgr_end.clone();
                             let d2 = d_end.clone();
                             tokio::spawn(async move {
-                                tokio::time::sleep(Duration::from_millis(if learned { 300 } else { 1500 })).await;
+                                tokio::time::sleep(Duration::from_millis(if learned {
+                                    300
+                                } else {
+                                    1500
+                                }))
+                                .await;
                                 if d2.hq_refs.load(Ordering::Relaxed) > 0 {
                                     m2.ensure_hq(&d2);
                                 }
@@ -1837,24 +2003,43 @@ impl DeviceManager {
                     me.repaint();
                 }
                 Err(_) if sess.is_disposed() || me.stopping.load(Ordering::Relaxed) => {
+                    let mut di = d2.inner.write();
+                    if di.hq.as_ref().map(|x| Arc::ptr_eq(x, &sess)).unwrap_or(false) {
+                        di.hq = None;
+                    }
+                    drop(di);
                     sess.dispose();
                 }
                 Err(e) => {
                     scrcpy::forget_pushed(&sess.addr);
-                    if Self::learn_from_failure(&d2, &sess, &e) {
-                        sess.dispose();
+                    let learned = Self::learn_from_failure(&d2, &sess, &e);
+                    let was_cur = {
+                        let mut di = d2.inner.write();
+                        if di.hq.as_ref().map(|x| Arc::ptr_eq(x, &sess)).unwrap_or(false) {
+                            di.hq = None;
+                            if !learned {
+                                di.hq_fails += 1;
+                            }
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    sess.dispose();
+                    if !was_cur {
+                        return;
+                    }
+                    if learned {
                         tokio::time::sleep(Duration::from_millis(300)).await;
                         if d2.hq_refs.load(Ordering::Relaxed) > 0 {
                             me.ensure_hq(&d2);
                         }
                         return;
                     }
-                    d2.inner.write().hq_fails += 1;
                     me.toast(
                         format!("Không mở được luồng nét ({}): {e}", me.label_of(&d2)),
                         true,
                     );
-                    sess.dispose();
                 }
             }
         });
@@ -1946,6 +2131,9 @@ impl DeviceManager {
             let mgr_end = self.clone();
             let slot_end = sess_slot.clone();
 
+            let d_vis = d.clone();
+            let mgr_vis = self.clone();
+
             ScrcpySession::new(
                 addr,
                 ScrcpyOptions {
@@ -1960,6 +2148,12 @@ impl DeviceManager {
                     codec_options: codec_opts,
                 },
                 ScrcpyCallbacks {
+                    should_decode: Some(Box::new(move |is_cfg| {
+                        is_cfg
+                            || (d_vis.visible.load(Ordering::Relaxed)
+                                && mgr_vis.live.load(Ordering::Relaxed)
+                                && !mgr_vis.minimized.load(Ordering::Relaxed))
+                    })),
                     on_packet: Some(Box::new(move |is_cfg, is_key, data| {
                         let is_cur = {
                             let cur = d_pkt.inner.read().boost.as_ref().map(Arc::as_ptr);
@@ -2103,17 +2297,22 @@ impl DeviceManager {
                 let old_t = di.thumb.replace(prev.clone());
                 di.status = "online".to_string();
                 di.error.clear();
+                let mut has_prev_frame = false;
                 if let Some(td) = &di.thumb_decoder {
                     td.resume();
+                    has_prev_frame = td.output.frame_count() > 0;
                 }
-                Some((prev, old_t))
+                Some((prev, old_t, has_prev_frame))
             } else {
                 None
             }
         };
-        if let Some((prev, old_t)) = reused {
+        if let Some((prev, old_t, has_prev_frame)) = reused {
             if let Some(t) = old_t {
                 t.dispose();
+            }
+            if has_prev_frame {
+                d.has_frame.store(true, Ordering::Relaxed);
             }
             prev.request_key_frame();
             Self::start_watch(d);
@@ -2200,8 +2399,16 @@ impl DeviceManager {
     pub fn acquire_hq(self: &Arc<Self>, d: &Arc<PhoneDevice>) {
         self.clear_boost(d);
         let prev = d.hq_refs.fetch_add(1, Ordering::AcqRel);
-        d.inner.write().hq_fails = 0;
-        self.ensure_hq(d);
+        let rec = {
+            let mut di = d.inner.write();
+            di.hq_fails = 0;
+            di.recovery.clone()
+        };
+        if let Some(r) = rec {
+            r.set_hq_active(true);
+        } else {
+            self.ensure_hq(d);
+        }
         if prev == 0 {
             self.sync_thumb_mode(d);
         }
@@ -2216,7 +2423,13 @@ impl DeviceManager {
         let next = prev - 1;
         d.hq_refs.store(next, Ordering::Release);
         if next == 0 {
-            let h = d.inner.write().hq.take();
+            let (h, rec) = {
+                let mut di = d.inner.write();
+                (di.hq.take(), di.recovery.clone())
+            };
+            if let Some(r) = rec {
+                r.set_hq_active(false);
+            }
             if let Some(h) = h {
                 h.dispose();
             }
@@ -2296,7 +2509,7 @@ impl DeviceManager {
         di.watch_resets = 0;
     }
 
-    pub fn set_visible(&self, d: &PhoneDevice, vis: bool) {
+    pub fn set_visible(&self, d: &Arc<PhoneDevice>, vis: bool) {
         let old = d.visible.swap(vis, Ordering::Relaxed);
         if old == vis {
             return;
@@ -2314,7 +2527,7 @@ impl DeviceManager {
             }
             Self::start_watch(d);
         } else {
-            // Ô khuất khỏi vùng nhìn: đóng băng bộ giải mã FFmpeg để trả lại ~6 MB RAM native mỗi máy!
+            self.clear_boost(d);
             let td = d.inner.read().thumb_decoder.clone();
             if let Some(td) = td {
                 td.park();
@@ -2338,6 +2551,7 @@ impl DeviceManager {
                 }
                 Self::start_watch(&d);
             } else if !live {
+                self.clear_boost(&d);
                 let td = d.inner.read().thumb_decoder.clone();
                 if let Some(td) = td {
                     td.park();
@@ -2347,14 +2561,61 @@ impl DeviceManager {
         self.repaint();
     }
 
+    pub fn set_minimized(&self, min: bool) {
+        let prev = self.minimized.swap(min, Ordering::AcqRel);
+        if prev == min {
+            return;
+        }
+        for d in self.devices() {
+            if min {
+                self.clear_boost(&d);
+                let td = d.inner.read().thumb_decoder.clone();
+                if let Some(td) = td {
+                    td.park();
+                }
+            } else {
+                if d.visible.load(Ordering::Relaxed) && self.live.load(Ordering::Relaxed) {
+                    let (td, t) = {
+                        let di = d.inner.read();
+                        (di.thumb_decoder.clone(), di.thumb.clone())
+                    };
+                    if let Some(td) = td {
+                        td.resume();
+                    }
+                    if let Some(t) = t {
+                        t.request_key_frame();
+                    }
+                    Self::start_watch(&d);
+                }
+                if d.hq_refs.load(Ordering::Relaxed) > 0 {
+                    let (hd, h) = {
+                        let di = d.inner.read();
+                        (di.hq_decoder.clone(), di.hq.clone())
+                    };
+                    if let Some(hd) = hd {
+                        hd.resume();
+                    }
+                    if let Some(h) = h {
+                        h.request_key_frame();
+                    }
+                }
+            }
+        }
+        if !min {
+            self.repaint();
+        }
+    }
+
     pub fn watch_tick(&self) {
+        if self.minimized.load(Ordering::Relaxed) {
+            return;
+        }
         let now = now_ms();
         let live = self.live.load(Ordering::Relaxed);
         for d in self.devices() {
             let vis = d.visible.load(Ordering::Relaxed);
             let zoomed = d.zoomed();
             let paused = d.paused();
-            let cur_frames = d.frames().map(|f| f.frame_count()).unwrap_or(0);
 
             let mut ask_kf: Option<(Option<Arc<H264Decoder>>, Arc<ScrcpySession>)> = None;
             {
@@ -2372,6 +2633,11 @@ impl DeviceManager {
                     di.watch_kf = false;
                     continue;
                 }
+                let cur_frames = di
+                    .thumb_decoder
+                    .as_ref()
+                    .map(|td| td.output.frame_count())
+                    .unwrap_or(0);
                 if cur_frames > di.watch_frames {
                     di.watching = false;
                     continue;
@@ -2394,7 +2660,7 @@ impl DeviceManager {
             }
             if let Some((dec, t)) = ask_kf {
                 if let Some(dec) = dec {
-                    dec.resume();
+                    dec.flush_and_wait_key();
                 }
                 t.request_key_frame();
             }
@@ -2451,6 +2717,9 @@ impl DeviceManager {
             let mgr_info = self.clone();
             let slot_info = rec_slot.clone();
 
+            let d_frm = d.clone();
+            let mgr_frm = self.clone();
+
             let d_end = d.clone();
             let mgr_end = self.clone();
             let slot_end = rec_slot.clone();
@@ -2478,6 +2747,10 @@ impl DeviceManager {
                         mgr_info.repaint();
                     }
                 }),
+                Box::new(move || {
+                    d_frm.has_frame.store(true, Ordering::Relaxed);
+                    mgr_frm.repaint();
+                }),
                 Box::new(move |reason| {
                     let Some(me) = slot_end.lock().as_ref().and_then(|w| w.upgrade()) else {
                         return;
@@ -2486,6 +2759,7 @@ impl DeviceManager {
                 }),
             )
         };
+        rec.set_hq_active(d.hq_refs.load(Ordering::Relaxed) > 0);
         *rec_slot.lock() = Some(Arc::downgrade(&rec));
         {
             let mut di = d.inner.write();
@@ -2531,7 +2805,22 @@ impl DeviceManager {
         });
     }
 
-    fn on_recovery_ended(self: &Arc<Self>, d: &Arc<PhoneDevice>, rec: &Arc<RecoverySession>, reason: &str) {
+    fn on_recovery_ended(
+        self: &Arc<Self>,
+        d: &Arc<PhoneDevice>,
+        rec: &Arc<RecoverySession>,
+        reason: &str,
+    ) {
+        let is_cur_fast = d
+            .inner
+            .read()
+            .recovery
+            .as_ref()
+            .map(|x| Arc::ptr_eq(x, rec))
+            .unwrap_or(false);
+        if !is_cur_fast {
+            return;
+        }
         let addr = rec.addr.clone();
         let should_retry = {
             let g = self.inner.read();
@@ -2629,7 +2918,7 @@ impl DeviceManager {
                 adb::shell(
                     &addr,
                     "dumpsys battery | grep -E '^  (level|AC powered|USB powered|Wireless powered|temperature):'; \
-                     ip -f inet addr show wlan0 2>/dev/null | grep -m1 inet; \
+                     ip -o -f inet addr show scope global 2>/dev/null | awk '{print \"IF=\" $2 \" \" $4}'; \
                      dumpsys power | grep -m1 -E 'mWakefulness='",
                     10_000,
                 )
@@ -2642,7 +2931,6 @@ impl DeviceManager {
                 static RE_TMP: OnceLock<Regex> = OnceLock::new();
                 static RE_WAKE: OnceLock<Regex> = OnceLock::new();
                 static RE_PWR: OnceLock<Regex> = OnceLock::new();
-                static RE_IP: OnceLock<Regex> = OnceLock::new();
 
                 let level = RE_LVL
                     .get_or_init(|| Regex::new(r"level:\s*(\d+)").unwrap())
@@ -2657,11 +2945,7 @@ impl DeviceManager {
                 let charging = RE_PWR
                     .get_or_init(|| Regex::new(r"(AC|USB|Wireless) powered:\s*true").unwrap())
                     .is_match(&o);
-                let ip = RE_IP
-                    .get_or_init(|| Regex::new(r"inet\s+(\d+\.\d+\.\d+\.\d+)").unwrap())
-                    .captures(&o)
-                    .map(|c| c[1].to_string())
-                    .unwrap_or_default();
+                let ip = Self::extract_eth_or_wlan_ip(&o);
                 let screen_on = RE_WAKE
                     .get_or_init(|| Regex::new(r"mWakefulness=(\w+)").unwrap())
                     .captures(&o)
@@ -2673,9 +2957,8 @@ impl DeviceManager {
                     di.battery = level;
                     di.temp = temp;
                     di.charging = charging;
-                    if !ip.is_empty() {
-                        di.ip = ip.clone();
-                    }
+                    // Xoá luôn IP cũ nếu máy đã tắt WiFi/mạng để không chặn quét LAN khi router cấp lại IP đó cho máy khác!
+                    di.ip = ip.clone();
                     di.screen_on = screen_on;
                     before != (di.battery, di.charging, di.ip.clone(), di.screen_on)
                 };
@@ -2825,11 +3108,12 @@ impl DeviceManager {
             g.wifi_busy = true;
         }
 
+        // Không bao giờ lồng khoá `store().state` và `self.inner` (tránh ABBA deadlock!)
+        let devices_snapshot = store().state.read().devices.clone();
         let targets = {
-            let st = store().state.read();
             let g = self.inner.read();
             Self::select_wifi_reconnect_targets(
-                &st.devices,
+                &devices_snapshot,
                 &g.by_id,
                 &g.serial_states,
                 &g.wifi_backoff,
@@ -2949,7 +3233,8 @@ impl DeviceManager {
             sk
         };
 
-        let hosts: Vec<String> = actions::local_hosts()
+        let hosts: Vec<String> = actions::local_hosts_async()
+            .await
             .into_iter()
             .filter(|h| !skip.contains(h))
             .collect();
@@ -3081,9 +3366,6 @@ impl DeviceManager {
 
         store().update_meta(&d.id, |m| {
             m.lan_ready = true;
-            if !ip.is_empty() {
-                m.wifi = Some(format!("{ip}:{port}"));
-            }
         });
         if !ip.is_empty() {
             Self::remember_wifi(&d.id, &format!("{ip}:{port}"));
@@ -3200,6 +3482,11 @@ impl DeviceManager {
         if d.switch_seq.load(Ordering::SeqCst) != seq {
             if store().meta(&d.id).prefer.as_deref() == Some("usb") {
                 let _ = adb::run_adb(&["disconnect".to_string(), target.clone()], 8000, None).await;
+                store().update_meta(&d.id, |m| {
+                    if m.prefer.as_deref() == Some("usb") && m.wifi.as_deref() == Some(target.as_str()) {
+                        m.wifi = None;
+                    }
+                });
             }
             return (false, REPLACED.to_string());
         }
@@ -3315,7 +3602,22 @@ impl DeviceManager {
             return false;
         }
         let serial = adb::split_addr(addr).0.to_string();
-        let meta_opt = store().state.read().devices.get(&serial).cloned();
+        let meta_opt = {
+            let st = store().state.read();
+            st.devices.get(&serial).cloned().or_else(|| {
+                let prefix = format!("{serial}#");
+                let mut matches = st
+                    .devices
+                    .iter()
+                    .filter(|(k, m)| k.starts_with(&prefix) && m.xwdb.is_some());
+                let first = matches.next().map(|(_, m)| m.clone());
+                if matches.next().is_none() {
+                    first
+                } else {
+                    None
+                }
+            })
+        };
         let Some((xw, expect_aid)) = meta_opt.and_then(|m| m.xwdb.map(|x| (x, m.android_id))) else {
             return self.discover_xwdb();
         };
@@ -3392,13 +3694,14 @@ impl DeviceManager {
 
         let me = self.clone();
         tokio::spawn(async move {
-            let targets: Vec<(String, u16)> = actions::local_hosts()
+            let targets: Vec<(String, u16)> = actions::local_hosts_async()
+                .await
                 .into_iter()
                 .filter(|h| !known.contains(h))
                 .map(|h| (h, 15555))
                 .collect();
             let open = adb::scan_tcp_ports(targets, 500, &me.stopping).await;
-            let mut found: HashMap<String, String> = HashMap::new();
+            let mut found: HashMap<String, (String, String)> = HashMap::new();
             for (ip, _) in open {
                 if found.len() == want.len() || me.stopping.load(Ordering::Relaxed) {
                     break;
@@ -3411,7 +3714,7 @@ impl DeviceManager {
                     for _ in 0..3 {
                         if let Ok(s) = adb::shell(
                             &a,
-                            "su -c 'cat /config/usb_gadget/*/strings/0x409/serialnumber' 2>/dev/null; getprop ro.boot.serialno; getprop ro.serialno",
+                            "echo \"AID=$(settings get secure android_id)\"; su -c 'cat /config/usb_gadget/*/strings/0x409/serialnumber' 2>/dev/null; getprop ro.boot.serialno; getprop ro.serialno",
                             8000,
                         )
                         .await
@@ -3423,8 +3726,18 @@ impl DeviceManager {
                         }
                         tokio::time::sleep(Duration::from_millis(800)).await;
                     }
-                    if let Some(hit) = ids.lines().map(|l| l.trim()).find(|l| want.contains(*l)) {
-                        found.insert(hit.to_string(), a.clone());
+                    let aid = ids
+                        .lines()
+                        .find_map(|l| l.trim().strip_prefix("AID="))
+                        .unwrap_or("")
+                        .to_string();
+                    if let Some(hit) = ids
+                        .lines()
+                        .map(|l| l.trim())
+                        .filter(|l| !l.starts_with("AID="))
+                        .find(|l| want.contains(*l))
+                    {
+                        found.insert(hit.to_string(), (a.clone(), aid));
                     }
                 }
                 let _ = adb::run_adb(&["disconnect".to_string(), a.clone()], 5000, None).await;
@@ -3433,8 +3746,18 @@ impl DeviceManager {
 
             me.inner.write().discovering = false;
             if !found.is_empty() {
-                for (s, a) in &found {
-                    store().update_meta(s, |m| m.xwdb = Some(a.clone()));
+                for (s, (a, aid)) in &found {
+                    let target_key = {
+                        let st = store().state.read();
+                        let aid12: String = aid.chars().take(12).collect();
+                        let exact = format!("{s}#{aid12}");
+                        if !aid12.is_empty() && st.devices.contains_key(&exact) {
+                            exact
+                        } else {
+                            s.clone()
+                        }
+                    };
+                    store().update_meta(&target_key, |m| m.xwdb = Some(a.clone()));
                 }
                 let unauth: Vec<String> = me
                     .inner
@@ -3510,6 +3833,14 @@ impl DeviceManager {
     }
 
     pub fn diagnostics(&self) -> (usize, usize, usize, usize, Vec<DiagRow>) {
+        // Lấy bảng số thứ tự trước khi khoá `self.inner` để tuyệt đối không lồng khoá `self.inner -> store().state`
+        let nums: HashMap<String, i32> = store()
+            .state
+            .read()
+            .devices
+            .iter()
+            .map(|(k, m)| (k.clone(), m.num))
+            .collect();
         let g = self.inner.read();
         let mut rows = Vec::new();
         for x in &g.last_track {
@@ -3534,7 +3865,14 @@ impl DeviceManager {
                 "Chưa có ô".to_string()
             };
             let tile = match d {
-                Some(dv) if !dv.pending => format!("#{:02}", dv.num()),
+                Some(dv) if !dv.pending => {
+                    let n = nums.get(&dv.id).copied().unwrap_or(0);
+                    if n > 0 {
+                        format!("#{n:02}")
+                    } else {
+                        "—".to_string()
+                    }
+                }
                 _ => "—".to_string(),
             };
             rows.push(DiagRow {
@@ -3613,18 +3951,20 @@ impl DeviceManager {
         ];
 
         store().state.write().groups = vec!["Farm A".to_string(), "Box LAN".to_string()];
+        for (i, (id, _, _, _, _, _, _, paused)) in configs.iter().enumerate() {
+            store().update_meta(id, |m| {
+                m.num = (i + 1) as i32;
+                m.groups = vec!["Farm A".to_string()];
+                m.paused = *paused;
+            });
+        }
 
         let mut g = self.inner.write();
         g.devices.clear();
         g.by_id.clear();
         g.serial_to_id.clear();
 
-        for (i, (id, model, tr_kind, addr, bat, tmp, hue, paused)) in configs.iter().enumerate() {
-            store().update_meta(id, |m| {
-                m.num = (i + 1) as i32;
-                m.groups = vec!["Farm A".to_string()];
-                m.paused = *paused;
-            });
+        for (i, (id, model, tr_kind, addr, bat, tmp, hue, _)) in configs.iter().enumerate() {
             let dev = PhoneDevice::new((*id).to_string(), false);
             dev.video_w.store(1080, Ordering::Relaxed);
             dev.video_h.store(2220, Ordering::Relaxed);
@@ -3737,5 +4077,50 @@ mod tests {
         assert_eq!(targets.len(), 2);
         assert!(targets.contains(&"192.168.0.160:5555".to_string()));
         assert!(targets.contains(&"192.168.0.58:5555".to_string()));
+    }
+
+    #[test]
+    fn duplicate_usb_serial_migration_never_deletes_sibling_phone() {
+        let mgr = DeviceManager::new(None);
+        mgr.stopping.store(true, Ordering::Relaxed);
+
+        // Máy clone #1 cắm trước với cùng USB serial `CLONESN01` (aid = aaaa1111bbbb2222)
+        let id1 = mgr.resolve_id("CLONESN01", "aaaa1111bbbb2222", "usb", "CLONESN01", "CLONESN01");
+        assert_eq!(id1, "CLONESN01");
+        store().update_meta(&id1, |m| {
+            m.label = "Clone 1".to_string();
+            m.xwdb = Some("1111".to_string());
+        });
+        let num1 = store().num_of(&id1);
+
+        // Máy clone #2 cắm cùng lúc (có @t5 từ `adb devices -l`, aid = cccc3333dddd4444) -> không được xoá nhầm dữ liệu của Clone 1!
+        let id2 = mgr.resolve_id(
+            "CLONESN01",
+            "cccc3333dddd4444",
+            "usb",
+            "CLONESN01@t5",
+            "CLONESN01",
+        );
+        assert_eq!(id2, "CLONESN01#cccc3333dddd");
+        assert!(store().state.read().devices.contains_key("CLONESN01"));
+        assert!(store().state.read().devices.contains_key("CLONESN01#cccc3333dddd"));
+        assert_eq!(store().num_of("CLONESN01"), num1);
+        assert_eq!(store().label_str_of("CLONESN01"), "Clone 1");
+        assert_ne!(store().num_of(&id2), num1);
+    }
+
+    #[tokio::test]
+    async fn set_single_mode_does_not_deadlock_with_populated_devices() {
+        let mgr = DeviceManager::new(None);
+        mgr.stopping.store(true, Ordering::Relaxed);
+        mgr.populate_selftest_mock();
+        assert!(!mgr.devices().is_empty());
+
+        mgr.set_single_mode(Some("R58M99001".to_string()));
+        assert_eq!(mgr.single_addr.read().as_deref(), Some("R58M99001"));
+        assert!(mgr.devices().is_empty());
+
+        mgr.set_single_mode(None);
+        assert!(mgr.single_addr.read().is_none());
     }
 }

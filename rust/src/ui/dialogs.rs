@@ -164,7 +164,10 @@ pub const ADB_PRESETS: &[Option<AdbPreset>] = &[
 
 pub struct ModePickerState {
     pub show_list: bool,
+    pub can_cancel: bool,
+    pub cancelled: bool,
     pub search: String,
+    search_focused: bool,
     pub devices: Arc<Mutex<Vec<AdbDevice>>>,
     pub models: Arc<Mutex<HashMap<String, String>>>,
     pub usb_serials: Arc<Mutex<HashMap<String, String>>>,
@@ -173,10 +176,13 @@ pub struct ModePickerState {
 }
 
 impl ModePickerState {
-    pub fn new(start_with_list: bool) -> Self {
+    pub fn new(start_with_list: bool, can_cancel: bool) -> Self {
         Self {
             show_list: start_with_list,
+            can_cancel,
+            cancelled: false,
             search: String::new(),
+            search_focused: false,
             devices: Arc::new(Mutex::new(Vec::new())),
             models: Arc::new(Mutex::new(HashMap::new())),
             usb_serials: Arc::new(Mutex::new(HashMap::new())),
@@ -298,7 +304,12 @@ impl ModePickerState {
 
         self.ensure_tracking(ui.ctx().clone());
         if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-            self.show_list = false;
+            if self.can_cancel {
+                self.cancelled = true;
+            } else {
+                self.show_list = false;
+                self.search_focused = false;
+            }
             return None;
         }
 
@@ -307,7 +318,12 @@ impl ModePickerState {
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     if styled_btn(ui, pal, Some("back"), &tr!("Quay lại"), BtnKind::Ghost).clicked() {
-                        self.show_list = false;
+                        if self.can_cancel {
+                            self.cancelled = true;
+                        } else {
+                            self.show_list = false;
+                            self.search_focused = false;
+                        }
                     }
                     ui.label(
                         RichText::new(tr!("Chọn điện thoại muốn hiển thị"))
@@ -321,11 +337,15 @@ impl ModePickerState {
                     });
                 });
                 ui.add_space(10.0);
-                ui.add(
+                let te = ui.add(
                     egui::TextEdit::singleline(&mut self.search)
                         .hint_text(tr!("Tìm số, tên, model, serial…"))
                         .desired_width(f32::INFINITY),
                 );
+                if !self.search_focused {
+                    te.request_focus();
+                    self.search_focused = true;
+                }
                 ui.add_space(10.0);
 
                 let devs = self.devices.lock().clone();
@@ -580,10 +600,12 @@ pub struct PromptDialog {
 pub struct TextDialog {
     pub text: String,
     pub press_enter: bool,
+    pub focused: bool,
 }
 
 pub struct UrlDialog {
     pub url: String,
+    pub focused: bool,
 }
 
 pub struct ShellDialog {
@@ -591,6 +613,7 @@ pub struct ShellDialog {
     pub cmd: String,
     pub root: bool,
     pub any_root: bool,
+    pub focused: bool,
 }
 
 pub struct BrightnessDialog {
@@ -607,6 +630,7 @@ pub struct GroupDialog {
     pub ids: Vec<String>,
     pub remove: bool,
     pub name: String,
+    pub focused: bool,
 }
 
 pub struct AppsDialog {
@@ -795,6 +819,13 @@ impl DialogBag {
             || self.otg.is_some()
             || self.diag.is_some()
             || self.donate
+    }
+
+    pub fn any_open(&self) -> bool {
+        self.any_modal_open()
+            || self.apps.is_some()
+            || self.files.is_some()
+            || self.task_results.is_some()
     }
 }
 

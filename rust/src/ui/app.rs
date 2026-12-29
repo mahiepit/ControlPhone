@@ -47,6 +47,7 @@ pub struct ControlPhoneApp {
     shown_ids: Vec<String>,
     selected: HashSet<String>,
     last_clicked_id: Option<String>,
+    last_plain_click: Option<(String, HashSet<String>, Instant)>,
     filter: String,
     search: String,
     sort: String,
@@ -54,6 +55,7 @@ pub struct ControlPhoneApp {
     hide_offline: bool,
     sidebar_open: bool,
     tile_w: f32,
+    pending_auto_fit: bool,
     theme: String,
     palette: Palette,
     titlebar_synced_dark: Option<bool>,
@@ -61,7 +63,9 @@ pub struct ControlPhoneApp {
     conn_addr: String,
     viewer_id: Option<String>,
     viewer_tex: Option<(String, TileTexture)>,
+    last_viewer_rect: Option<Rect>,
     textures: HashMap<String, TileTexture>,
+    scratch_rgba: Vec<u8>,
     rr_cursor: usize,
 
     touch_state: Option<TouchDragState>,
@@ -75,6 +79,8 @@ pub struct ControlPhoneApp {
     text_buf: String,
     text_targets: Vec<Arc<PhoneDevice>>,
     text_due: Option<Instant>,
+    captured_phone_events: Vec<egui::Event>,
+    suppress_keyup: HashSet<Key>,
 
     popup_menu: Option<ActivePopupMenu>,
     dialogs: DialogBag,
@@ -109,6 +115,9 @@ pub struct ControlPhoneApp {
 impl ControlPhoneApp {
     pub fn new(cc: &eframe::CreationContext<'_>, startup: StartupMode) -> Self {
         setup_fonts(&cc.egui_ctx);
+        cc.egui_ctx.options_mut(|o| {
+            o.zoom_with_keyboard = false;
+        });
 
         let ui_prefs = store().ui.read().clone();
         let theme = if ui_prefs.theme == "light" {
@@ -128,8 +137,8 @@ impl ControlPhoneApp {
             (None, None)
         } else {
             match startup {
-                StartupMode::Ask => (None, Some(ModePickerState::new(false))),
-                StartupMode::Pick => (None, Some(ModePickerState::new(true))),
+                StartupMode::Ask => (None, Some(ModePickerState::new(false, false))),
+                StartupMode::Pick => (None, Some(ModePickerState::new(true, false))),
                 StartupMode::All => (None, None),
                 StartupMode::Single(a) => (Some(a), None),
             }
@@ -193,7 +202,7 @@ impl ControlPhoneApp {
             .map(|v| format!(" · FFmpeg {v}"))
             .unwrap_or_default();
         let side_foot = format!(
-            "ControlPhone v3.0.0 (Rust · Direct3D 12)\nADB: {}\nscrcpy-server 5.0{ff_ver}",
+            "ControlPhone v3.0.1 (Rust · Direct3D 12)\nADB: {}\nscrcpy-server 5.0{ff_ver}",
             adb::adb_path().display()
         );
 
@@ -228,6 +237,7 @@ impl ControlPhoneApp {
             shown_ids: Vec::new(),
             selected,
             last_clicked_id: None,
+            last_plain_click: None,
             filter: ui_prefs.filter,
             search: String::new(),
             sort: ui_prefs.sort,
@@ -235,13 +245,16 @@ impl ControlPhoneApp {
             hide_offline: ui_prefs.hide_offline,
             sidebar_open: ui_prefs.sidebar,
             tile_w: ui_prefs.tile_w.clamp(110.0, 520.0),
+            pending_auto_fit: false,
             theme,
             palette,
             titlebar_synced_dark: None,
             conn_addr: String::new(),
             viewer_id: None,
             viewer_tex: None,
+            last_viewer_rect: None,
             textures: HashMap::new(),
+            scratch_rgba: Vec::new(),
             rr_cursor: 0,
             touch_state: None,
             marquee_state: None,
@@ -252,6 +265,8 @@ impl ControlPhoneApp {
             text_buf: String::new(),
             text_targets: Vec::new(),
             text_due: None,
+            captured_phone_events: Vec::new(),
+            suppress_keyup: HashSet::new(),
             popup_menu: None,
             dialogs: DialogBag::default(),
             toasts,
@@ -302,8 +317,7 @@ impl ControlPhoneApp {
         if d.solo_hidden() {
             return false;
         }
-        let st = d.inner.read().status.clone();
-        if self.hide_offline && st == "offline" {
+        if self.hide_offline && d.inner.read().status == "offline" {
             return false;
         }
         let f = self.filter.as_str();
@@ -319,30 +333,34 @@ impl ControlPhoneApp {
         if f == "bad" && d.is_online() {
             return false;
         }
-        if f == "paused" && !d.paused() {
+        if f == "paused" && !store().paused_of(&d.id) {
             return false;
         }
         if let Some(grp) = f.strip_prefix("group:") {
-            if !d.groups().iter().any(|g| g == grp) {
+            if !store().in_group(&d.id, grp) {
                 return false;
             }
         }
-        let q = self.search.trim().to_ascii_lowercase();
-        if !q.is_empty() {
+        let q_trim = self.search.trim();
+        if !q_trim.is_empty() {
+            let q = q_trim.to_ascii_lowercase();
             let di = d.inner.read();
-            let keys: Vec<String> = di.transports.keys().cloned().collect();
-            let hay = format!(
-                "{} #{} h{} {} {} {} {}",
-                d.num(),
-                d.num(),
-                d.num(),
-                d.label(),
-                di.model,
-                di.ip,
-                keys.join(" ")
-            )
-            .to_ascii_lowercase();
-            if !hay.contains(&q) && !d.id.to_ascii_lowercase().contains(&q) {
+            let num = store().num_of(&d.id).unwrap_or(0);
+            let lbl = store().label_str_of(&d.id).to_ascii_lowercase();
+            let num_s = num.to_string();
+            let matched = d.id.to_ascii_lowercase().contains(&q)
+                || lbl.contains(&q)
+                || (num > 0
+                    && (num_s.contains(&q)
+                        || format!("#{num}").contains(&q)
+                        || format!("h{num}").contains(&q)))
+                || di.model.to_ascii_lowercase().contains(&q)
+                || di.ip.to_ascii_lowercase().contains(&q)
+                || di
+                    .transports
+                    .keys()
+                    .any(|k| k.to_ascii_lowercase().contains(&q));
+            if !matched {
                 return false;
             }
         }
@@ -456,6 +474,11 @@ impl ControlPhoneApp {
         if self.viewer_id.as_deref() == Some(id) {
             return;
         }
+        if let Some(bid) = self.boosted_id.take() {
+            if let Some(bd) = self.manager.get(&bid) {
+                self.manager.clear_boost(&bd);
+            }
+        }
         if let Some(old_id) = self.viewer_id.take() {
             if let Some(old_d) = self.manager.get(&old_id) {
                 self.manager.release_hq(&old_d);
@@ -509,12 +532,35 @@ impl ControlPhoneApp {
         let n = self.shown_ids.len().max(1);
         let w_avail = (grid_rect.width() - 24.0).max(120.0);
         let h_avail = (grid_rect.height() - 12.0).max(160.0);
-        let ratio = 2.055f32;
+        let mut ratio_sum = 0.0f32;
+        let mut ratio_cnt = 0usize;
+        for id in &self.shown_ids {
+            if let Some(tex) = self.textures.get(id) {
+                if tex.w > 0 && tex.h > 0 {
+                    ratio_sum += (tex.h as f32 / tex.w as f32).clamp(0.5, 2.6);
+                    ratio_cnt += 1;
+                    continue;
+                }
+            }
+            if let Some(d) = self.manager.get(id) {
+                let vw = d.video_w.load(Ordering::Relaxed);
+                let vh = d.video_h.load(Ordering::Relaxed);
+                if vw > 0 && vh > 0 {
+                    ratio_sum += (vh as f32 / vw as f32).clamp(0.5, 2.6);
+                    ratio_cnt += 1;
+                }
+            }
+        }
+        let ratio = if ratio_cnt > 0 {
+            (ratio_sum / ratio_cnt as f32).clamp(0.5, 2.6)
+        } else {
+            2.055f32
+        };
         let mut best = 110.0f32;
         for cols in 1..=n {
             let rows = (n + cols - 1) / cols;
             let by_w = w_avail / (cols as f32) - 10.0;
-            let by_h = (h_avail / (rows as f32) - 26.0) / ratio + 4.0;
+            let by_h = (h_avail / (rows as f32) - 36.0) / ratio + 4.0;
             best = best.max(by_w.min(by_h));
         }
         self.set_tile_w((best.floor() - 1.0).clamp(110.0, 520.0));
@@ -537,11 +583,13 @@ impl ControlPhoneApp {
             }
             let cnt = list.len();
             self.manager.set_solo(Some(list));
+            self.pending_auto_fit = true;
             self.toast(
                 tr!("Chỉ hiển thị {0} máy — các máy khác đã ẩn và tạm dừng xem", cnt),
                 "ok",
             );
         } else {
+            self.pending_auto_fit = false;
             self.manager.set_solo(None);
             self.toast(tr!("Đã hiển thị lại tất cả máy"), "ok");
             let prev = store().ui.read().tile_w_before_solo;
@@ -680,17 +728,21 @@ impl ControlPhoneApp {
         self.toast(tr!("Đã dán vào {0} máy: \"{1}\"", sent, preview), "ok");
     }
 
-    fn flush_text_buf(&mut self) {
+    fn flush_text_buf(&mut self) -> bool {
         self.text_due = None;
+        let mut used_paste = false;
         if !self.text_buf.is_empty() && !self.text_targets.is_empty() {
             for d in &self.text_targets {
                 if let Some(s) = d.control_session() {
-                    s.type_text(&self.text_buf, false);
+                    if s.type_text(&self.text_buf, false) {
+                        used_paste = true;
+                    }
                 }
             }
         }
         self.text_buf.clear();
         self.text_targets.clear();
+        used_paste
     }
 
     fn keyboard_target(&self) -> Option<Arc<PhoneDevice>> {
@@ -704,6 +756,39 @@ impl ControlPhoneApp {
             .and_then(|id| self.manager.get(id))
     }
 
+    fn is_routing_keys_to_phone(&self, ctx: &Context) -> bool {
+        self.mode_picker.is_none()
+            && self.offer_import.is_none()
+            && self.popup_menu.is_none()
+            && !self.dialogs.any_open()
+            && ctx.memory(|m| m.focused().is_none())
+            && self
+                .keyboard_target()
+                .map(|d| d.is_online())
+                .unwrap_or(false)
+    }
+
+    fn push_phone_text(&mut self, ctx: &Context, kd: &Arc<PhoneDevice>, raw_txt: &str) {
+        let clean: String = raw_txt.chars().filter(|c| !c.is_control()).collect();
+        if clean.is_empty() {
+            return;
+        }
+        let targets = targets_for(kd, &self.manager, &self.selected, self.sync_active());
+        let same = self.text_targets.len() == targets.len()
+            && self
+                .text_targets
+                .iter()
+                .zip(targets.iter())
+                .all(|(a, b)| a.id == b.id);
+        if !self.text_targets.is_empty() && !same {
+            self.flush_text_buf();
+        }
+        self.text_targets = targets;
+        self.text_buf.push_str(&clean);
+        self.text_due = Some(Instant::now() + Duration::from_millis(25));
+        ctx.request_repaint_after(Duration::from_millis(26));
+    }
+
     fn handle_global_keyboard(&mut self, ctx: &Context) {
         if let Some(due) = self.text_due {
             if Instant::now() >= due {
@@ -713,63 +798,120 @@ impl ControlPhoneApp {
             }
         }
 
-        if self.mode_picker.is_some() || ctx.wants_keyboard_input() {
+        if self.mode_picker.is_some() {
+            self.captured_phone_events.clear();
+            self.suppress_keyup.clear();
             return;
         }
 
-        let events = ctx.input(|i| i.events.clone());
-        let mods = ctx.input(|i| i.modifiers);
+        let mut events = std::mem::take(&mut self.captured_phone_events);
+        let ui_events = ctx.input(|i| i.events.clone());
+        events.extend(ui_events);
+
         let single_mode = self.manager.single_addr.read().is_some();
+
+        // 1) Xử lý phím Escape ưu tiên trước wants_keyboard_input() để luôn đóng được menu / hộp thoại đang mở!
+        let has_esc = events.iter().any(|ev| {
+            matches!(
+                ev,
+                egui::Event::Key {
+                    key: Key::Escape,
+                    pressed: true,
+                    ..
+                }
+            )
+        });
+        if has_esc {
+            let consume_esc = |ctx: &Context| {
+                ctx.input_mut(|i| {
+                    i.events.retain(|ev| {
+                        !matches!(ev, egui::Event::Key { key: Key::Escape, .. })
+                    });
+                });
+            };
+            if self.popup_menu.take().is_some() {
+                consume_esc(ctx);
+                return;
+            }
+            if self.offer_import.take().is_some() {
+                consume_esc(ctx);
+                return;
+            }
+            if self.dialogs.close_topmost_on_esc() {
+                consume_esc(ctx);
+                return;
+            }
+            if !ctx.wants_keyboard_input() {
+                if self.viewer_id.is_some() && !single_mode {
+                    self.close_viewer();
+                    consume_esc(ctx);
+                    return;
+                }
+                if !self.selected.is_empty() {
+                    self.selected.clear();
+                    consume_esc(ctx);
+                    return;
+                }
+            }
+        }
+
+        if ctx.wants_keyboard_input()
+            || self.offer_import.is_some()
+            || self.popup_menu.is_some()
+            || self.dialogs.any_open()
+        {
+            self.suppress_keyup.clear();
+            return;
+        }
+
+        let mods = ctx.input(|i| i.modifiers);
 
         for ev in events {
             match ev {
                 egui::Event::Paste(pasted) => {
-                    if !self.dialogs.any_modal_open() {
-                        let targets = self.paste_targets();
-                        if !targets.is_empty() {
-                            let txt = if pasted.is_empty() {
-                                win32::clipboard_get_text().unwrap_or_default()
-                            } else {
-                                pasted
-                            };
-                            self.paste_to_phones(&targets, &txt, false);
-                        }
+                    let targets = self.paste_targets();
+                    if !targets.is_empty() {
+                        let txt = if pasted.is_empty() {
+                            win32::clipboard_get_text().unwrap_or_default()
+                        } else {
+                            pasted
+                        };
+                        self.paste_to_phones(&targets, &txt, false);
                     }
                 }
                 egui::Event::Copy => {
-                    if !self.dialogs.any_modal_open() {
-                        if let Some(kd) = self.keyboard_target() {
-                            if kd.is_online() {
-                                act_targets(&[kd], "copy");
-                            }
+                    if let Some(kd) = self.keyboard_target() {
+                        if kd.is_online() {
+                            act_targets(&[kd], "copy");
                         }
                     }
                 }
-                egui::Event::Text(txt) => {
-                    if self.dialogs.any_modal_open() || mods.ctrl || mods.alt {
-                        continue;
-                    }
-                    let clean: String = txt.chars().filter(|c| !c.is_control()).collect();
-                    if clean.is_empty() {
-                        continue;
-                    }
+                egui::Event::Cut => {
                     if let Some(kd) = self.keyboard_target() {
                         if kd.is_online() {
                             let targets =
                                 targets_for(&kd, &self.manager, &self.selected, self.sync_active());
-                            let same = self.text_targets.len() == targets.len()
-                                && self
-                                    .text_targets
-                                    .iter()
-                                    .zip(targets.iter())
-                                    .all(|(a, b)| a.id == b.id);
-                            if !self.text_targets.is_empty() && !same {
-                                self.flush_text_buf();
-                            }
-                            self.text_targets = targets;
-                            self.text_buf.push_str(&clean);
-                            self.text_due = Some(Instant::now() + Duration::from_millis(25));
-                            ctx.request_repaint_after(Duration::from_millis(26));
+                            act_targets(&targets, "cut");
+                        }
+                    }
+                }
+                egui::Event::Text(txt) => {
+                    if mods.ctrl || mods.alt {
+                        continue;
+                    }
+                    if let Some(kd) = self.keyboard_target() {
+                        if kd.is_online() {
+                            self.push_phone_text(ctx, &kd, &txt);
+                        }
+                    }
+                }
+                egui::Event::Ime(egui::ImeEvent::Commit(txt)) => {
+                    if mods.ctrl || mods.alt {
+                        continue;
+                    }
+                    if let Some(kd) = self.keyboard_target() {
+                        if kd.is_online() {
+                            self.push_phone_text(ctx, &kd, &txt);
                         }
                     }
                 }
@@ -779,42 +921,60 @@ impl ControlPhoneApp {
                     modifiers,
                     ..
                 } => {
-                    if pressed && key == Key::Escape {
-                        if self.popup_menu.take().is_some() {
-                            continue;
-                        }
-                        if self.dialogs.close_topmost_on_esc() {
-                            continue;
-                        }
-                        if self.viewer_id.is_some() && !single_mode {
-                            self.close_viewer();
-                            continue;
-                        }
-                        self.selected.clear();
+                    if !pressed && self.suppress_keyup.remove(&key) {
                         continue;
                     }
-                    if self.dialogs.any_modal_open() {
+                    if pressed && key == Key::Escape {
                         continue;
                     }
                     if pressed && key == Key::F3 {
                         self.toggle_sync();
                         continue;
                     }
-                    if pressed && modifiers.ctrl && !modifiers.alt && key == Key::V {
-                        let targets = self.paste_targets();
-                        if !targets.is_empty() {
-                            let txt = win32::clipboard_get_text().unwrap_or_default();
-                            self.paste_to_phones(&targets, &txt, false);
+                    if modifiers.ctrl && !modifiers.alt && matches!(key, Key::C | Key::V | Key::X) {
+                        if pressed && key == Key::V {
+                            let targets = self.paste_targets();
+                            if !targets.is_empty() {
+                                let txt = win32::clipboard_get_text().unwrap_or_default();
+                                self.paste_to_phones(&targets, &txt, false);
+                            }
+                        } else if pressed && key == Key::C {
+                            if let Some(kd) = self.keyboard_target() {
+                                if kd.is_online() {
+                                    act_targets(&[kd], "copy");
+                                }
+                            }
+                        } else if pressed && key == Key::X {
+                            if let Some(kd) = self.keyboard_target() {
+                                if kd.is_online() {
+                                    let targets = targets_for(
+                                        &kd,
+                                        &self.manager,
+                                        &self.selected,
+                                        self.sync_active(),
+                                    );
+                                    act_targets(&targets, "cut");
+                                }
+                            }
+                        }
+                        if pressed {
+                            self.suppress_keyup.insert(key);
                         }
                         continue;
                     }
                     if pressed && modifiers.ctrl && !modifiers.alt && key == Key::A {
-                        if self.keyboard_target().is_none() {
+                        let online_target = self
+                            .keyboard_target()
+                            .map(|d| d.is_online())
+                            .unwrap_or(false);
+                        if !online_target {
+                            self.selected.clear();
                             for d in self.manager.devices() {
                                 if !d.pending && self.match_filter(&d) {
                                     self.selected.insert(d.id.clone());
                                 }
                             }
+                            self.suppress_keyup.insert(Key::A);
                             continue;
                         }
                     }
@@ -827,23 +987,40 @@ impl ControlPhoneApp {
                             // cắt ký tự cuối trong text_buf thay vì gửi dư phím xoá xuống Android!
                             if pressed && key == Key::Backspace && !self.text_buf.is_empty() {
                                 self.text_buf.pop();
+                                self.suppress_keyup.insert(Key::Backspace);
                                 continue;
                             }
                             let code = special_android_keycode(key, modifiers);
                             if code != 0 {
-                                if pressed {
-                                    self.flush_text_buf();
-                                }
-                                let action = if pressed { 0 } else { 1 };
+                                let pasted_vn = if pressed {
+                                    self.flush_text_buf()
+                                } else {
+                                    false
+                                };
                                 let meta = android_meta_state(modifiers);
-                                for d in targets_for(
+                                let targets = targets_for(
                                     &kd,
                                     &self.manager,
                                     &self.selected,
                                     self.sync_active(),
-                                ) {
-                                    if let Some(s) = d.control_session() {
-                                        s.send(msg::keycode(action, code, 0, meta));
+                                );
+                                // Nếu vừa dán tiếng Việt qua clipboard ngay trước khi bấm Enter/Tab, trễ 85ms để ứng dụng Android dán xong chữ cuối trước khi gửi!
+                                if pressed && pasted_vn && matches!(key, Key::Enter | Key::Tab) {
+                                    self.suppress_keyup.insert(key);
+                                    for d in targets {
+                                        if let Some(s) = d.control_session() {
+                                            tokio::spawn(async move {
+                                                tokio::time::sleep(Duration::from_millis(85)).await;
+                                                s.key_press(code, meta);
+                                            });
+                                        }
+                                    }
+                                } else {
+                                    let action = if pressed { 0 } else { 1 };
+                                    for d in targets {
+                                        if let Some(s) = d.control_session() {
+                                            s.send(msg::keycode(action, code, 0, meta));
+                                        }
                                     }
                                 }
                             }
@@ -1061,6 +1238,10 @@ impl ControlPhoneApp {
                 format!("{kbps:.0} kbps")
             };
 
+            // Dọn GPU texture của các máy đã bị xoá khỏi danh sách
+            self.textures
+                .retain(|id, _| self.manager.get(id).is_some());
+
             // Lưu danh sách chọn nếu thay đổi
             let cur_sel: Vec<String> = self.selected.iter().cloned().collect();
             let changed = {
@@ -1097,14 +1278,35 @@ impl ControlPhoneApp {
 }
 
 impl eframe::App for ControlPhoneApp {
+    fn raw_input_hook(&mut self, ctx: &Context, raw_input: &mut egui::RawInput) {
+        if self.is_routing_keys_to_phone(ctx) {
+            let mut rest = Vec::with_capacity(raw_input.events.len());
+            for ev in raw_input.events.drain(..) {
+                match ev {
+                    egui::Event::Paste(_)
+                    | egui::Event::Copy
+                    | egui::Event::Cut
+                    | egui::Event::Text(_)
+                    | egui::Event::Ime(egui::ImeEvent::Commit(_))
+                    | egui::Event::Key { .. } => {
+                        self.captured_phone_events.push(ev);
+                    }
+                    other => rest.push(other),
+                }
+            }
+            raw_input.events = rest;
+        }
+    }
+
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         if ctx.style().visuals.panel_fill != self.palette.bg {
             self.palette.apply_to_ctx(ctx);
         }
         if self.titlebar_synced_dark != Some(self.palette.dark) {
             self.palette.apply_to_ctx(ctx);
-            win32::apply_dark_title_bar(self.palette.dark);
-            self.titlebar_synced_dark = Some(self.palette.dark);
+            if win32::apply_dark_title_bar(self.palette.dark) {
+                self.titlebar_synced_dark = Some(self.palette.dark);
+            }
         }
 
         // Xử lý thoát gọn (chờ điện thoại bật lại màn hình thật + kill adb con)
@@ -1137,6 +1339,14 @@ impl eframe::App for ControlPhoneApp {
                     ctx_close.send_viewport_cmd(egui::ViewportCommand::Close);
                 });
             }
+            return;
+        }
+
+        let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
+        self.manager.set_minimized(minimized);
+        if minimized && self.selftest_dir.is_none() {
+            self.captured_phone_events.clear();
+            self.periodic_maintenance(ctx);
             return;
         }
 
@@ -1187,7 +1397,7 @@ impl eframe::App for ControlPhoneApp {
             }
         }
 
-        // Màn hình chọn chế độ khi khởi động
+        // Màn hình chọn chế độ khi khởi động hoặc chuyển máy giữa phiên
         if let Some(mut picker) = self.mode_picker.take() {
             let mut pick_result = None;
             egui::CentralPanel::default()
@@ -1195,10 +1405,25 @@ impl eframe::App for ControlPhoneApp {
                 .show(ctx, |ui| {
                     pick_result = picker.render(ui, &self.palette);
                 });
-            if let Some(choice) = pick_result {
+            if picker.cancelled {
                 picker.stop_tracking();
-                *self.manager.single_addr.write() = choice.clone();
-                self.manager.start();
+            } else if let Some(choice) = pick_result {
+                picker.stop_tracking();
+                if let Some(ref addr) = choice {
+                    store().ui.write().last_single = addr.clone();
+                    store().save_ui();
+                }
+                if self.manager.is_started() {
+                    self.close_viewer();
+                    self.manager.set_single_mode(choice.clone());
+                    self.textures.clear();
+                } else {
+                    *self.manager.single_addr.write() = choice.clone();
+                    let no_adb = std::env::var("CP_NO_ADB").map(|v| v == "1").unwrap_or(false);
+                    if !no_adb {
+                        self.manager.start();
+                    }
+                }
                 let title = if choice.is_some() {
                     format!("ControlPhone — {}", tr!("Chỉ hiển thị 1 điện thoại"))
                 } else {
@@ -1215,10 +1440,20 @@ impl eframe::App for ControlPhoneApp {
         let single_addr = self.manager.single_addr.read().clone();
         let is_single = single_addr.is_some();
 
-        // Chế độ 1 máy: tự động mở viewer khi máy đã được nhận
-        if is_single {
-            if let Some(d) = self.manager.devices().into_iter().find(|x| !x.pending) {
-                if self.viewer_id.is_none() && d.active_addr().is_some() {
+        // Chế độ 1 máy: tự động mở viewer đúng máy đã chọn khi máy đã được nhận
+        if let Some(ref saddr) = single_addr {
+            let all_devs = self.manager.devices();
+            let target_dev = all_devs
+                .iter()
+                .find(|x| {
+                    !x.pending
+                        && (x.active_addr().as_deref() == Some(saddr.as_str())
+                            || x.inner.read().transports.contains_key(saddr))
+                })
+                .or_else(|| all_devs.iter().find(|x| !x.pending && x.active_addr().is_some()))
+                .cloned();
+            if let Some(d) = target_dev {
+                if self.viewer_id.as_deref() != Some(d.id.as_str()) {
                     self.open_viewer(&d.id);
                 }
             }
@@ -1233,13 +1468,20 @@ impl eframe::App for ControlPhoneApp {
         // Tải lên GPU các khung hình mới
         if let Some(vid) = &self.viewer_id {
             if let Some(vd) = self.manager.get(vid) {
-                update_viewer_texture(ctx, &vd, &mut self.viewer_tex);
+                update_viewer_texture(ctx, &vd, &mut self.viewer_tex, &mut self.scratch_rgba);
             }
         }
         let focus_hides_grid =
             is_single || (self.viewer_id.is_some() && store().state.read().settings.focus_viewer);
         if !focus_hides_grid {
-            upload_dirty_textures(ctx, &shown_devices, &mut self.textures, &mut self.rr_cursor);
+            upload_dirty_textures(
+                ctx,
+                &self.manager,
+                &shown_devices,
+                &mut self.textures,
+                &mut self.rr_cursor,
+                &mut self.scratch_rgba,
+            );
         }
 
         // ==================== THANH TRÊN ====================
@@ -1429,15 +1671,13 @@ impl eframe::App for ControlPhoneApp {
                             .on_hover_text(tr!("Chỉ kết nối và hiển thị 1 điện thoại (mượt nhất)"))
                             .clicked()
                         {
-                            self.close_viewer();
-                            self.mode_picker = Some(ModePickerState::new(true));
+                            self.mode_picker = Some(ModePickerState::new(true, true));
                         }
                     } else {
                         if styled_btn(ui, &self.palette, Some("phone"), &tr!("Chọn máy khác"), BtnKind::Ghost)
                             .clicked()
                         {
-                            self.close_viewer();
-                            self.mode_picker = Some(ModePickerState::new(true));
+                            self.mode_picker = Some(ModePickerState::new(true, true));
                         }
                         if styled_btn(
                             ui,
@@ -1450,6 +1690,7 @@ impl eframe::App for ControlPhoneApp {
                         {
                             self.close_viewer();
                             self.manager.set_single_mode(None);
+                            self.textures.clear();
                             ctx.send_viewport_cmd(egui::ViewportCommand::Title(
                                 "ControlPhone".to_string(),
                             ));
@@ -1850,11 +2091,14 @@ impl eframe::App for ControlPhoneApp {
         }
 
         // ==================== MÀN HÌNH LỚN BÊN PHẢI (khi không ẩn lưới) ====================
+        let popup_open = self.popup_menu.is_some();
         let mut viewer_out = ViewerActionOut::default();
         if !focus_hides_grid && self.viewer_id.is_some() {
-            let side_w = (ctx.screen_rect().width() * 0.42).clamp(360.0, 620.0);
-            egui::SidePanel::right("viewer_side_pane")
-                .exact_width(side_w)
+            let max_side_w = (ctx.screen_rect().width() - 320.0).clamp(340.0, 920.0);
+            let side_w = (ctx.screen_rect().width() * 0.42).clamp(340.0, max_side_w.min(620.0));
+            let pane_resp = egui::SidePanel::right("viewer_side_pane")
+                .default_width(side_w)
+                .width_range(320.0..=max_side_w)
                 .resizable(true)
                 .frame(
                     Frame::NONE
@@ -1879,8 +2123,12 @@ impl eframe::App for ControlPhoneApp {
                         &mut self.touch_state,
                         &self.shot_busy,
                         &mut self.hovered_viewer,
+                        popup_open,
                     );
                 });
+            self.last_viewer_rect = Some(pane_resp.response.rect);
+        } else {
+            self.last_viewer_rect = None;
         }
 
         // ==================== KHU CHÍNH (Lưới hoặc Màn hình lớn toàn vùng) ====================
@@ -1907,6 +2155,7 @@ impl eframe::App for ControlPhoneApp {
                         &mut self.touch_state,
                         &self.shot_busy,
                         &mut self.hovered_viewer,
+                        popup_open,
                     );
                     return;
                 }
@@ -1964,6 +2213,7 @@ impl eframe::App for ControlPhoneApp {
                         &shown_devices,
                         &mut self.selected,
                         &mut self.last_clicked_id,
+                        &mut self.last_plain_click,
                         sync_on,
                         vid.as_deref(),
                         self.tile_w,
@@ -1973,11 +2223,13 @@ impl eframe::App for ControlPhoneApp {
                         &mut self.hover_dev_id,
                         &mut self.hover_since,
                         &mut self.boosted_id,
+                        popup_open,
                     );
                 }
             });
 
-        if request_fit && grid_area_rect.width() > 50.0 {
+        if (request_fit || self.pending_auto_fit) && grid_area_rect.width() > 50.0 {
+            self.pending_auto_fit = false;
             self.fit_tiles(grid_area_rect);
         }
         if let Some(factor) = grid_out.zoom_tile_factor {
@@ -2063,40 +2315,50 @@ impl ControlPhoneApp {
             .corner_radius(CornerRadius::same(7))
             .inner_margin(Margin::symmetric(8, 5));
         let mut clicked_row = false;
-        let resp = frame
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(icon(ic)).size(13.0).color(self.palette.muted));
-                    let lbl_resp = ui.add(
-                        egui::Label::new(RichText::new(label).color(self.palette.text))
-                            .truncate()
-                            .sense(egui::Sense::click()),
+        let mut child_btn_clicked = false;
+        let mut child_btn_hovered = false;
+        let inner = frame.show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(icon(ic)).size(13.0).color(self.palette.muted));
+                let lbl_resp = ui.add(
+                    egui::Label::new(RichText::new(label).color(self.palette.text))
+                        .truncate()
+                        .sense(egui::Sense::click()),
+                );
+                if lbl_resp.clicked() {
+                    clicked_row = true;
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(count.to_string())
+                            .size(11.5)
+                            .color(self.palette.muted),
                     );
-                    if lbl_resp.clicked() {
-                        clicked_row = true;
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.label(
-                            RichText::new(count.to_string())
-                                .size(11.5)
-                                .color(self.palette.muted),
-                        );
-                        if let Some(g) = &group_name {
-                            if ui
-                                .small_button(icon("x"))
-                                .on_hover_text(tr!("Xoá nhóm"))
-                                .clicked()
-                            {
-                                self.dialogs.confirm = Some(ConfirmDialog {
-                                    title: tr!("Xoá nhóm"),
-                                    message: tr!("Xoá nhóm \"{0}\"? (Không ảnh hưởng tới máy)", g),
-                                    ok_label: tr!("Xoá"),
-                                    danger: true,
-                                    action: ConfirmAction::DeleteGroup(g.clone()),
-                                });
-                            }
+                    if let Some(g) = &group_name {
+                        let del_btn = ui
+                            .small_button(icon("x"))
+                            .on_hover_text(tr!("Xoá nhóm"));
+                        if del_btn.hovered() {
+                            child_btn_hovered = true;
                         }
-                        if select_btn && ui.small_button(tr!("chọn")).clicked() {
+                        if del_btn.clicked() {
+                            child_btn_clicked = true;
+                            self.dialogs.confirm = Some(ConfirmDialog {
+                                title: tr!("Xoá nhóm"),
+                                message: tr!("Xoá nhóm \"{0}\"? (Không ảnh hưởng tới máy)", g),
+                                ok_label: tr!("Xoá"),
+                                danger: true,
+                                action: ConfirmAction::DeleteGroup(g.clone()),
+                            });
+                        }
+                    }
+                    if select_btn {
+                        let sel_btn = ui.small_button(tr!("chọn"));
+                        if sel_btn.hovered() {
+                            child_btn_hovered = true;
+                        }
+                        if sel_btn.clicked() {
+                            child_btn_clicked = true;
                             self.selected.clear();
                             for d in self.manager.devices() {
                                 if d.pending || d.solo_hidden() {
@@ -2107,10 +2369,10 @@ impl ControlPhoneApp {
                                     "usb" => d.transport().as_deref() == Some("usb"),
                                     "wifi" => d.transport().as_deref() == Some("wifi"),
                                     "bad" => !d.is_online(),
-                                    "paused" => d.paused(),
+                                    "paused" => store().paused_of(&d.id),
                                     k if k.starts_with("group:") => {
                                         let gn = &k[6..];
-                                        d.groups().iter().any(|x| x == gn)
+                                        store().in_group(&d.id, gn)
                                     }
                                     _ => false,
                                 };
@@ -2120,12 +2382,17 @@ impl ControlPhoneApp {
                             }
                             self.toast(tr!("Đã chọn {0} máy", self.selected.len()), "");
                         }
-                    });
+                    }
                 });
-            })
-            .response
-            .interact(egui::Sense::click());
-        if resp.clicked() || clicked_row {
+            });
+        });
+        let row_rect = inner.response.rect;
+        let row_hovered = !child_btn_hovered && ui.rect_contains_pointer(row_rect);
+        if row_hovered {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        let bg_clicked = row_hovered && ui.input(|i| i.pointer.primary_clicked());
+        if !child_btn_clicked && (clicked_row || bg_clicked) {
             self.filter = key.to_string();
             store().ui.write().filter = self.filter.clone();
             store().save_ui();
@@ -2204,6 +2471,7 @@ impl ControlPhoneApp {
                     self.dialogs.text = Some(TextDialog {
                         text: String::new(),
                         press_enter: false,
+                        focused: false,
                     });
                 }
             }
@@ -2248,6 +2516,7 @@ impl ControlPhoneApp {
                 if !self.sel_ids(false).is_empty() {
                     self.dialogs.url = Some(UrlDialog {
                         url: String::new(),
+                        focused: false,
                     });
                 }
             }
@@ -2265,6 +2534,7 @@ impl ControlPhoneApp {
                         cmd: String::new(),
                         root: false,
                         any_root,
+                        focused: false,
                     });
                 }
             }
@@ -2366,13 +2636,26 @@ impl ControlPhoneApp {
 
         let screen = ctx.screen_rect();
         let pos = Pos2::new(
-            active.pos.x.clamp(8.0, (screen.max.x - 320.0).max(8.0)),
+            active.pos.x.clamp(8.0, (screen.max.x - 356.0).max(8.0)),
             active.pos.y.clamp(8.0, (screen.max.y - 520.0).max(8.0)),
         );
+        let scroll_salt = match &active.kind {
+            PopupMenuKind::WifiHistory => "popup_wifi_hist",
+            PopupMenuKind::ActionConn => "popup_act_conn",
+            PopupMenuKind::More => "popup_more",
+            PopupMenuKind::Tile { show_adb_sub, .. } => {
+                if *show_adb_sub {
+                    "popup_tile_adb"
+                } else {
+                    "popup_tile_main"
+                }
+            }
+        };
 
         let area_resp = egui::Area::new(Id::new("cp_popup_menu"))
             .order(Order::Foreground)
             .fixed_pos(pos)
+            .constrain_to(screen.shrink(8.0))
             .show(ctx, |ui| {
                 Frame::NONE
                     .fill(self.palette.bg3)
@@ -2382,7 +2665,7 @@ impl ControlPhoneApp {
                     .show(ui, |ui| {
                         ui.set_max_width(340.0);
                         ScrollArea::vertical()
-                            .id_salt("popup_menu_scroll")
+                            .id_salt(scroll_salt)
                             .max_height((screen.height() - pos.y - 24.0).max(240.0))
                             .show(ui, |ui| {
                                 ui.spacing_mut().item_spacing.y = 2.0;
@@ -2461,14 +2744,14 @@ impl ControlPhoneApp {
                                         if menu_row(ui, &self.palette, "tag", &tr!("Thêm vào nhóm…"), false) {
                                             let ids = self.sel_ids(false);
                                             if !ids.is_empty() {
-                                                self.dialogs.group = Some(GroupDialog { ids, remove: false, name: String::new() });
+                                                self.dialogs.group = Some(GroupDialog { ids, remove: false, name: String::new(), focused: false });
                                             }
                                             keep = false;
                                         }
                                         if menu_row(ui, &self.palette, "tag", &tr!("Bỏ khỏi nhóm…"), false) {
                                             let ids = self.sel_ids(false);
                                             if !ids.is_empty() {
-                                                self.dialogs.group = Some(GroupDialog { ids, remove: true, name: String::new() });
+                                                self.dialogs.group = Some(GroupDialog { ids, remove: true, name: String::new(), focused: false });
                                             }
                                             keep = false;
                                         }
@@ -2657,7 +2940,7 @@ impl ControlPhoneApp {
                                                 keep = false;
                                             }
                                             if menu_row(ui, &self.palette, "terminal", &tr!("Lệnh tuỳ chỉnh…"), false) {
-                                                self.dialogs.shell = Some(ShellDialog { ids: one.clone(), cmd: String::new(), root: false, any_root: false });
+                                                self.dialogs.shell = Some(ShellDialog { ids: one.clone(), cmd: String::new(), root: false, any_root: false, focused: false });
                                                 keep = false;
                                             }
                                             if menu_row(ui, &self.palette, "type", &tr!("Đổi tên…"), false) {
@@ -2740,7 +3023,7 @@ impl ControlPhoneApp {
                                             ui.separator();
                                             if menu_row(ui, &self.palette, "terminal", &tr!("Lệnh tuỳ chỉnh…"), false) {
                                                 let any_root = ids.iter().any(|id| self.manager.get(id).map(|x| x.inner.read().root).unwrap_or(false));
-                                                self.dialogs.shell = Some(ShellDialog { ids: ids.clone(), cmd: String::new(), root: false, any_root });
+                                                self.dialogs.shell = Some(ShellDialog { ids: ids.clone(), cmd: String::new(), root: false, any_root, focused: false });
                                                 keep = false;
                                             }
                                             if menu_row(ui, &self.palette, "power", &tr!("Khởi động lại máy…"), true) {
@@ -2849,7 +3132,7 @@ impl ControlPhoneApp {
                                             keep = false;
                                         }
                                         if menu_row(ui, &self.palette, "tag", &tr!("Thêm vào nhóm…"), false) {
-                                            self.dialogs.group = Some(GroupDialog { ids: one.clone(), remove: false, name: String::new() });
+                                            self.dialogs.group = Some(GroupDialog { ids: one.clone(), remove: false, name: String::new(), focused: false });
                                             keep = false;
                                         }
                                         if menu_row(ui, &self.palette, "apps", &tr!("Ứng dụng…"), false) {
@@ -3250,16 +3533,24 @@ impl ControlPhoneApp {
                 .default_width(460.0)
                 .show(ctx, |ui| {
                     field_label(ui, &self.palette, &pr.label);
-                    let te = ui.add(
-                        TextEdit::singleline(&mut pr.value)
-                            .hint_text(&pr.hint)
-                            .desired_width(f32::INFINITY),
-                    );
+                    let mut te_out = TextEdit::singleline(&mut pr.value)
+                        .hint_text(&pr.hint)
+                        .desired_width(f32::INFINITY)
+                        .show(ui);
                     if !pr.focused {
-                        te.request_focus();
+                        te_out.response.request_focus();
+                        let end = pr.value.chars().count();
+                        te_out
+                            .state
+                            .cursor
+                            .set_char_range(Some(egui::text::CCursorRange::two(
+                                egui::text::CCursor::new(0),
+                                egui::text::CCursor::new(end),
+                            )));
+                        te_out.state.store(ctx, te_out.response.id);
                         pr.focused = true;
                     }
-                    if te.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                    if te_out.response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                         saved = true;
                     }
                     ui.add_space(12.0);
@@ -3296,11 +3587,15 @@ impl ControlPhoneApp {
                         &self.palette,
                         &tr!("Nội dung (hỗ trợ tiếng Việt, emoji). Hãy chạm vào ô nhập trên điện thoại trước."),
                     );
-                    ui.add(
+                    let te = ui.add(
                         TextEdit::multiline(&mut d.text)
                             .desired_rows(4)
                             .desired_width(f32::INFINITY),
                     );
+                    if !d.focused {
+                        te.request_focus();
+                        d.focused = true;
+                    }
                     ui.checkbox(&mut d.press_enter, tr!("Nhấn Enter sau khi gửi"));
                     note_box(
                         ui,
@@ -3308,8 +3603,11 @@ impl ControlPhoneApp {
                         &tr!("Văn bản được dán qua clipboard nên gõ được mọi ký tự có dấu."),
                     );
                     ui.add_space(8.0);
+                    let ctrl_enter =
+                        ui.input(|i| i.modifiers.ctrl && i.key_pressed(Key::Enter));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if styled_btn(ui, &self.palette, Some("type"), &tr!("Gửi"), BtnKind::Primary).clicked()
+                        if (styled_btn(ui, &self.palette, Some("type"), &tr!("Gửi"), BtnKind::Primary).clicked()
+                            || ctrl_enter)
                             && !d.text.is_empty()
                         {
                             let t = self.sel_online();
@@ -3343,6 +3641,10 @@ impl ControlPhoneApp {
                             .hint_text("https://...")
                             .desired_width(f32::INFINITY),
                     );
+                    if !d.focused {
+                        te.request_focus();
+                        d.focused = true;
+                    }
                     let enter = te.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                     ui.add_space(10.0);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -3382,12 +3684,20 @@ impl ControlPhoneApp {
                 .show(ctx, |ui| {
                     field_label(ui, &self.palette, &tr!("Lệnh"));
                     let hist = store().ui.read().shell_hist.clone();
+                    let mut enter = false;
                     ui.horizontal(|ui| {
-                        ui.add(
+                        let te = ui.add(
                             TextEdit::singleline(&mut d.cmd)
                                 .hint_text(tr!("vd: getprop ro.build.version.release"))
                                 .desired_width((ui.available_width() - 42.0).max(100.0)),
                         );
+                        if !d.focused {
+                            te.request_focus();
+                            d.focused = true;
+                        }
+                        if te.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                            enter = true;
+                        }
                         egui::ComboBox::from_id_salt("shell_hist_cb")
                             .width(34.0)
                             .selected_text(icon("more"))
@@ -3421,7 +3731,8 @@ impl ControlPhoneApp {
                     );
                     ui.add_space(10.0);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if styled_btn(ui, &self.palette, Some("terminal"), &tr!("Chạy"), BtnKind::Primary).clicked()
+                        if (styled_btn(ui, &self.palette, Some("terminal"), &tr!("Chạy"), BtnKind::Primary).clicked()
+                            || enter)
                             && !d.cmd.trim().is_empty()
                         {
                             let cmd = d.cmd.trim().to_string();
@@ -3589,11 +3900,16 @@ impl ControlPhoneApp {
                             tr!("Chọn nhóm có sẵn hoặc nhập tên nhóm mới")
                         },
                     );
-                    ui.add(
+                    let te = ui.add(
                         TextEdit::singleline(&mut d.name)
                             .hint_text(tr!("vd: Nhóm A"))
                             .desired_width(f32::INFINITY),
                     );
+                    if !d.focused {
+                        te.request_focus();
+                        d.focused = true;
+                    }
+                    let enter = te.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                     let existing = store().state.read().groups.clone();
                     if !existing.is_empty() {
                         ui.horizontal_wrapped(|ui| {
@@ -3611,7 +3927,8 @@ impl ControlPhoneApp {
                         } else {
                             tr!("Thêm")
                         };
-                        if styled_btn(ui, &self.palette, None, &ok_lbl, BtnKind::Primary).clicked()
+                        if (styled_btn(ui, &self.palette, None, &ok_lbl, BtnKind::Primary).clicked()
+                            || enter)
                             && !d.name.trim().is_empty()
                         {
                             let nm: String = d.name.trim().chars().take(30).collect();
@@ -4283,7 +4600,7 @@ impl ControlPhoneApp {
                         }
                         if styled_btn(ui, &self.palette, Some("copy"), &tr!("Sao chép báo cáo"), BtnKind::Default).clicked() {
                             let mut rep = vec![
-                                format!("ControlPhone v3.0.0 (Rust) diag — adb={adb_c} device={dev_c} tiles={tiles} dupSerials={dups}"),
+                                format!("ControlPhone v3.0.1 (Rust) diag — adb={adb_c} device={dev_c} tiles={tiles} dupSerials={dups}"),
                                 adb::adb_path().to_string_lossy().into_owned(),
                                 ver,
                             ];
@@ -4498,6 +4815,13 @@ impl ControlPhoneApp {
         if let Some(mut d) = self.dialogs.files.take() {
             let mut open = true;
             let mut close_btn = false;
+            if let Some(live_addr) = self
+                .manager
+                .get(&d.dev_id)
+                .and_then(|dv| dv.active_addr())
+            {
+                d.addr = live_addr;
+            }
             let cur_dir = d.current_dir.lock().clone();
             if !d.loading.load(Ordering::Acquire) && d.path_input.is_empty() {
                 d.path_input = cur_dir.clone();
@@ -4534,23 +4858,59 @@ impl ControlPhoneApp {
                             d.load_dir(target, ctx.clone());
                         }
                         if styled_btn(ui, &self.palette, Some("upload"), &tr!("Tải lên đây"), BtnKind::Primary).clicked() {
-                            if let Some(picked) = rfd::FileDialog::new().pick_files() {
-                                let ids = if d.upload_all_selected {
-                                    self.sel_ids(false)
-                                } else {
-                                    vec![d.dev_id.clone()]
-                                };
-                                for f in picked {
-                                    let nm = f
-                                        .file_name()
-                                        .and_then(|n| n.to_str())
-                                        .unwrap_or("file")
-                                        .to_string();
-                                    let mut bp = BatchParams::default();
-                                    bp.str_map.insert("file".to_string(), f.to_string_lossy().into_owned());
-                                    bp.str_map.insert("dir".to_string(), cur_dir.clone());
-                                    bp.str_map.insert("name".to_string(), nm.clone());
-                                    self.run_batch("push", &ids, bp, tr!("Gửi {0}", nm), false);
+                            let ids = if d.upload_all_selected {
+                                self.sel_ids(false)
+                            } else if self
+                                .manager
+                                .get(&d.dev_id)
+                                .and_then(|dv| dv.active_addr())
+                                .is_some()
+                            {
+                                vec![d.dev_id.clone()]
+                            } else {
+                                self.toast(tr!("Máy đang mất kết nối"), "err");
+                                Vec::new()
+                            };
+                            if !ids.is_empty() {
+                                if let Some(picked) = rfd::FileDialog::new().pick_files() {
+                                    let mut upload_tasks = Vec::new();
+                                    for f in picked {
+                                        let nm = f
+                                            .file_name()
+                                            .and_then(|n| n.to_str())
+                                            .unwrap_or("file")
+                                            .to_string();
+                                        let mut bp = BatchParams::default();
+                                        bp.str_map.insert("file".to_string(), f.to_string_lossy().into_owned());
+                                        bp.str_map.insert("dir".to_string(), cur_dir.clone());
+                                        bp.str_map.insert("name".to_string(), nm.clone());
+                                        if let Some(t) = self.run_batch("push", &ids, bp, tr!("Gửi {0}", nm), false) {
+                                            upload_tasks.push(t);
+                                        }
+                                    }
+                                    if !upload_tasks.is_empty() {
+                                        let reload_addr = d.addr.clone();
+                                        let reload_dir = cur_dir.clone();
+                                        let cur_arc = d.current_dir.clone();
+                                        let items_arc = d.items.clone();
+                                        let loading_arc = d.loading.clone();
+                                        let ctx_up = ctx.clone();
+                                        tokio::spawn(async move {
+                                            for _ in 0..600 {
+                                                if upload_tasks.iter().all(|t| t.inner.read().finished) {
+                                                    break;
+                                                }
+                                                tokio::time::sleep(Duration::from_millis(200)).await;
+                                            }
+                                            loading_arc.store(true, Ordering::Release);
+                                            if let Ok((np, list)) = actions::list_files(&reload_addr, &reload_dir).await {
+                                                *cur_arc.lock() = np;
+                                                *items_arc.lock() = Ok(list);
+                                            }
+                                            loading_arc.store(false, Ordering::Release);
+                                            ctx_up.request_repaint();
+                                        });
+                                    }
                                 }
                             }
                         }
@@ -4623,10 +4983,10 @@ impl ControlPhoneApp {
                                                         .save_file()
                                                     {
                                                         let addr = d.addr.clone();
-                                                        let full_q = format!("cat {}", adb::shell_quote(&full));
+                                                        let remote = full.clone();
                                                         let mgr = self.manager.clone();
                                                         tokio::spawn(async move {
-                                                            match adb::exec_to_file(&addr, &full_q, &save_to).await {
+                                                            match actions::pull_file(&addr, &remote, &save_to).await {
                                                                 Ok(()) => mgr.toast(
                                                                     tr!("Đã lưu: {0}", save_to.display()),
                                                                     false,
@@ -4803,7 +5163,8 @@ impl ControlPhoneApp {
                         self.palette.line
                     };
                     let mut close_clicked = false;
-                    let resp = Frame::NONE
+                    let mut close_hovered = false;
+                    let inner = Frame::NONE
                         .fill(self.palette.bg2)
                         .stroke(Stroke::new(1.0_f32, border))
                         .corner_radius(CornerRadius::same(9))
@@ -4812,7 +5173,11 @@ impl ControlPhoneApp {
                             ui.horizontal(|ui| {
                                 ui.add(egui::Label::new(RichText::new(&task.title).strong()).truncate());
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if ui.small_button(icon("x")).clicked() {
+                                    let x_btn = ui.small_button(icon("x"));
+                                    if x_btn.hovered() {
+                                        close_hovered = true;
+                                    }
+                                    if x_btn.clicked() {
                                         close_clicked = true;
                                     }
                                 });
@@ -4850,12 +5215,16 @@ impl ControlPhoneApp {
                                     .color(self.palette.muted),
                                 );
                             });
-                        })
-                        .response
-                        .interact(egui::Sense::click());
+                        });
+                    let card_rect = inner.response.rect;
+                    let card_hovered = !close_hovered && ui.rect_contains_pointer(card_rect);
+                    if card_hovered {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
+                    let card_clicked = card_hovered && ui.input(|i| i.pointer.primary_clicked());
                     if close_clicked {
                         remove_task_id = Some(task.id);
-                    } else if resp.clicked() {
+                    } else if card_clicked {
                         self.dialogs.task_results = Some(task.clone());
                     }
                     ui.add_space(4.0);
@@ -4881,7 +5250,7 @@ impl ControlPhoneApp {
                 let over_viewer = focus_hides_grid
                     || ctx
                         .input(|i| i.pointer.hover_pos())
-                        .map(|p| p.x > ctx.screen_rect().width() * 0.55)
+                        .and_then(|p| self.last_viewer_rect.map(|r| r.contains(p)))
                         .unwrap_or(false);
                 if over_viewer {
                     (Some(vd.clone()), self.menu_targets(&vd))
@@ -5049,7 +5418,7 @@ impl ControlPhoneApp {
         match self.selftest_step {
             0 => {
                 i18n::init(Some("vi"));
-                self.mode_picker = Some(ModePickerState::new(false));
+                self.mode_picker = Some(ModePickerState::new(false, false));
             }
             1 => {
                 self.mode_picker = None;

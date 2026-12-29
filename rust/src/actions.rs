@@ -120,6 +120,18 @@ impl Actions {
         !g.is_empty()
     }
 
+    fn prune_finished_tasks(&self) {
+        let mut list = self.tasks.write();
+        while list.len() > 6 {
+            if let Some(pos) = list.iter().rposition(|x| x.inner.read().finished) {
+                list.remove(pos);
+            } else {
+                // Không bao giờ xoá tác vụ đang chạy dở!
+                break;
+            }
+        }
+    }
+
     pub fn run_batch(
         self: &Arc<Self>,
         op: &str,
@@ -146,17 +158,8 @@ impl Actions {
             inner: RwLock::new(BatchTaskState::default()),
         });
 
-        {
-            let mut list = self.tasks.write();
-            list.insert(0, task.clone());
-            while list.len() > 6 {
-                if let Some(pos) = list.iter().rposition(|x| x.inner.read().finished) {
-                    list.remove(pos);
-                } else {
-                    list.pop();
-                }
-            }
-        }
+        self.tasks.write().insert(0, task.clone());
+        self.prune_finished_tasks();
         self.notify_task(&task);
         self.running_tasks.fetch_add(1, Ordering::Relaxed);
 
@@ -175,7 +178,9 @@ impl Actions {
                 let op = op_str.clone();
                 let p = params.clone();
                 handles.push(tokio::spawn(async move {
-                    let Ok(_permit) = lim.acquire().await else { return };
+                    let Ok(_permit) = lim.acquire().await else {
+                        return;
+                    };
                     let (ok, msg_out) = match d.active_addr() {
                         Some(addr) => me.exec_op(&op, &d, &addr, &p).await,
                         None => (false, "Máy đã mất kết nối".to_string()),
@@ -210,6 +215,7 @@ impl Actions {
                 st.finish_at_ms = crate::scrcpy::now_ms();
                 st.ok_count
             };
+            me.prune_finished_tasks();
             if task2.op == "screenshot" && ok_cnt > 0 {
                 me.manager.toast(tr!("Đã lưu {0} ảnh chụp", ok_cnt), false);
             }
@@ -228,7 +234,14 @@ impl Actions {
     ) -> (bool, String) {
         match op {
             "shell" => {
-                let raw = p.s("cmd");
+                // Người dùng thường gõ cả tiền tố "adb shell ..." vào ô lệnh ADB shell (vd "adb shell wm size 1080x2220")
+                let mut raw = p.s("cmd").trim();
+                if let Some(rest) = raw.strip_prefix("adb ") {
+                    let rt = rest.trim_start();
+                    if let Some(after_sh) = rt.strip_prefix("shell ") {
+                        raw = after_sh.trim_start();
+                    }
+                }
                 let cmd = if p.b("root") {
                     format!("su -c {}", adb::shell_quote(raw))
                 } else {
@@ -243,7 +256,11 @@ impl Actions {
                 let mut args = adb::sel(addr);
                 if let Some(b) = &p.bundle {
                     if b.apks.len() > 1 {
-                        args.extend(["install-multiple".to_string(), "-r".to_string(), "-d".to_string()]);
+                        args.extend([
+                            "install-multiple".to_string(),
+                            "-r".to_string(),
+                            "-d".to_string(),
+                        ]);
                         for a in &b.apks {
                             args.push(a.to_string_lossy().into_owned());
                         }
@@ -264,13 +281,28 @@ impl Actions {
                     ]);
                 }
                 let (_, out) = adb::run_adb(&args, 10 * 60 * 1000, None).await;
-                let tail: Vec<&str> = out.lines().rev().take(2).collect::<Vec<_>>().into_iter().rev().collect();
+                let tail: Vec<&str> = out
+                    .lines()
+                    .rev()
+                    .take(2)
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect();
                 let summary = tail.join(" ").trim().to_string();
                 if !out.contains("Success") {
                     return (false, summary);
                 }
                 if let Some(b) = &p.bundle {
                     for (local, remote) in &b.obbs {
+                        if let Some((parent, _)) = remote.rsplit_once('/') {
+                            let _ = adb::shell(
+                                addr,
+                                &format!("mkdir -p {}", adb::shell_quote(parent)),
+                                10_000,
+                            )
+                            .await;
+                        }
                         let mut p_args = adb::sel(addr);
                         p_args.extend([
                             "push".to_string(),
@@ -452,7 +484,8 @@ impl Actions {
                     return (true, "Đã đặt cổng 5555 (máy chưa có IP WiFi)".to_string());
                 }
                 let target = format!("{ip}:5555");
-                let (_, out) = adb::run_adb(&["connect".to_string(), target.clone()], 10_000, None).await;
+                let (_, out) =
+                    adb::run_adb(&["connect".to_string(), target.clone()], 10_000, None).await;
                 let ok = out.contains("connected to");
                 if ok {
                     DeviceManager::remember_wifi(&d.id, &target);
@@ -462,7 +495,9 @@ impl Actions {
                     if ok {
                         format!("Đã bật ADB WiFi cố định: {target}")
                     } else {
-                        format!("Đã đặt cổng 5555 nhưng không kết nối được ({out}). ROM có thể chặn ADB TCP.")
+                        format!(
+                            "Đã đặt cổng 5555 nhưng không kết nối được ({out}). ROM có thể chặn ADB TCP."
+                        )
                     },
                 )
             }
@@ -532,7 +567,9 @@ impl Actions {
                 let v = p.s("value").parse::<i32>().unwrap_or(40).clamp(0, 255);
                 let _ = adb::shell(
                     addr,
-                    &format!("settings put system screen_brightness_mode 0; settings put system screen_brightness {v}"),
+                    &format!(
+                        "settings put system screen_brightness_mode 0; settings put system screen_brightness {v}"
+                    ),
                     10_000,
                 )
                 .await;
@@ -607,8 +644,14 @@ impl Actions {
         (found, results)
     }
 
-    pub fn launch_scrcpy(&self, addr: Option<&str>, extra: &[&str], title: Option<&str>) -> (bool, String) {
-        let Some(exe) = find_asset(&["scrcpy/scrcpy.exe", "vendor/scrcpy-win64-v5.0/scrcpy.exe"]) else {
+    pub fn launch_scrcpy(
+        &self,
+        addr: Option<&str>,
+        extra: &[&str],
+        title: Option<&str>,
+    ) -> (bool, String) {
+        let Some(exe) = find_asset(&["scrcpy/scrcpy.exe", "vendor/scrcpy-win64-v5.0/scrcpy.exe"])
+        else {
             return (false, "Không thấy scrcpy.exe".to_string());
         };
         let mut cmd = std::process::Command::new(&exe);
@@ -632,7 +675,10 @@ impl Actions {
         cmd.env("ADB", adb::adb_path());
         match cmd.spawn() {
             Ok(child) => {
-                self.scrcpy_children.lock().push(child);
+                let mut g = self.scrcpy_children.lock();
+                // Dọn ngay các tiến trình scrcpy.exe đã đóng để không rò rỉ HANDLE Windows khi chạy 24/7
+                g.retain_mut(|c| matches!(c.try_wait(), Ok(None)));
+                g.push(child);
                 (true, format!("Đã mở scrcpy {}", shown_args.join(" ")))
             }
             Err(e) => (false, e.to_string()),
@@ -640,10 +686,10 @@ impl Actions {
     }
 }
 
-/// Đọc danh sách card mạng IPv4 thật của PC (hỗ trợ mạng farm /22../30, bỏ vEthernet/VMware/WSL/VirtualBox/Hyper-V).
+/// Đọc danh sách card mạng IPv4 thật của PC (hỗ trợ mạng farm /22../30, kiểm tra cả Description trong `ipconfig /all` để bỏ VirtualBox/VMware/WSL/Hyper-V/TAP).
 pub fn local_interfaces() -> Vec<(String, [u8; 4], u8)> {
-    // Dùng PowerShell/ipconfig? Không — gọi ipconfig hoặc Get-NetIPAddress chậm; phân tích trực tiếp đầu ra `ipconfig` cực nhanh (~15ms)!
     let Ok(out) = std::process::Command::new("ipconfig")
+        .arg("/all")
         .creation_flags_no_window()
         .output()
     else {
@@ -652,26 +698,33 @@ pub fn local_interfaces() -> Vec<(String, [u8; 4], u8)> {
     let text = String::from_utf8_lossy(&out.stdout);
     static VIRT_RE: OnceLock<Regex> = OnceLock::new();
     static IP4_RE: OnceLock<Regex> = OnceLock::new();
-    let virt_re = VIRT_RE
-        .get_or_init(|| Regex::new(r"(?i)vEthernet|VirtualBox|VMware|WSL|Hyper-V|Loopback").unwrap());
-    let ip4_re = IP4_RE
-        .get_or_init(|| Regex::new(r"(\d+\.\d+\.\d+\.\d+)").unwrap());
+    let virt_re = VIRT_RE.get_or_init(|| {
+        Regex::new(r"(?i)vEthernet|VirtualBox|VMware|WSL|Hyper-V|Loopback|TAP-Windows|ZeroTier|Tailscale").unwrap()
+    });
+    let ip4_re = IP4_RE.get_or_init(|| Regex::new(r"(\d+\.\d+\.\d+\.\d+)").unwrap());
 
     let mut res = Vec::new();
     let mut cur_adapter = String::new();
+    let mut cur_skip = false;
     let mut cur_ip: Option<[u8; 4]> = None;
 
     for line in text.lines() {
         let trimmed = line.trim();
         if !line.starts_with(' ') && !line.starts_with('\t') && trimmed.ends_with(':') {
             cur_adapter = trimmed.trim_end_matches(':').to_string();
+            cur_skip = virt_re.is_match(&cur_adapter);
             cur_ip = None;
             continue;
         }
-        if virt_re.is_match(&cur_adapter) {
+        if cur_skip {
             continue;
         }
         let low = trimmed.to_ascii_lowercase();
+        if (low.starts_with("description") || low.contains(". :")) && virt_re.is_match(trimmed) {
+            cur_skip = true;
+            cur_ip = None;
+            continue;
+        }
         if low.contains("ipv4") {
             if let Some(m) = ip4_re.captures(trimmed) {
                 let octs: Vec<u8> = m[1].split('.').filter_map(|x| x.parse().ok()).collect();
@@ -735,25 +788,33 @@ pub fn local_hosts() -> Vec<String> {
     list
 }
 
+pub async fn local_hosts_async() -> Vec<String> {
+    tokio::task::spawn_blocking(local_hosts)
+        .await
+        .unwrap_or_default()
+}
+
 pub async fn list_files(addr: &str, raw_dir: &str) -> Result<(String, Vec<FileItem>), String> {
     let dir = if raw_dir.trim().is_empty() {
         "/sdcard/"
     } else {
         raw_dir.trim()
     };
+    // Dùng `find . -maxdepth 1 -mindepth 1 -exec stat ... {} +` để không bị lỗi tràn ARG_MAX trên thư mục Camera hàng vạn ảnh!
     let o = adb::shell(
         addr,
         &format!(
-            "cd {} 2>&1 && stat -c '%F|%s|%Y|%n' * .[!.]* 2>/dev/null",
+            "cd {} 2>&1 && find . -maxdepth 1 -mindepth 1 -exec stat -c '%F|%s|%Y|%n' {{}} + 2>/dev/null",
             adb::shell_quote(dir)
         ),
-        15_000,
+        20_000,
     )
     .await?;
     let first = o.lines().next().unwrap_or("");
     if first.contains("No such file")
         || first.contains("Permission denied")
         || first.contains("Not a directory")
+        || first.contains("can't cd")
     {
         return Err(o.trim().to_string());
     }
@@ -763,8 +824,12 @@ pub async fn list_files(addr: &str, raw_dir: &str) -> Result<(String, Vec<FileIt
         if parts.len() < 4 {
             continue;
         }
-        let name = parts[3..].join("|");
-        if matches!(name.as_str(), "" | "*" | ".[!.]*") {
+        let raw_name = parts[3..].join("|");
+        let name = raw_name
+            .strip_prefix("./")
+            .unwrap_or(&raw_name)
+            .to_string();
+        if matches!(name.as_str(), "" | "." | ".." | "*" | ".[!.]*") {
             continue;
         }
         let is_dir = parts[0].contains("directory") || parts[0].contains("symbolic link");
@@ -793,16 +858,44 @@ pub async fn list_files(addr: &str, raw_dir: &str) -> Result<(String, Vec<FileIt
     Ok((format!("{}/", dir.trim_end_matches('/')), items))
 }
 
-pub async fn delete_path(addr: &str, p: &str) -> Result<String, String> {
-    if p.is_empty()
-        || p == "/"
-        || !(p.starts_with("/sdcard/")
-            || p.starts_with("/storage/")
-            || p.starts_with("/data/local/tmp/"))
-    {
-        return Err("Chỉ cho phép xoá trong /sdcard, /storage hoặc /data/local/tmp".to_string());
+pub async fn pull_file(addr: &str, remote: &str, local: &Path) -> Result<(), String> {
+    let mut args = adb::sel(addr);
+    args.extend([
+        "pull".to_string(),
+        remote.to_string(),
+        local.to_string_lossy().into_owned(),
+    ]);
+    let (code, out) = adb::run_adb(&args, 15 * 60 * 1000, None).await;
+    if code == 0 && local.exists() {
+        Ok(())
+    } else {
+        Err(if out.is_empty() {
+            "Không tải được tệp".to_string()
+        } else {
+            out
+        })
     }
-    adb::shell(addr, &format!("rm -rf {} 2>&1", adb::shell_quote(p)), 30_000).await
+}
+
+pub async fn delete_path(addr: &str, p: &str) -> Result<String, String> {
+    let norm = p.trim();
+    let has_dotdot = norm.split('/').any(|seg| seg == "..");
+    let is_root_dir = matches!(
+        norm.trim_end_matches('/'),
+        "" | "/" | "/sdcard" | "/storage" | "/data" | "/data/local" | "/data/local/tmp"
+    );
+    let allowed_prefix = norm.starts_with("/sdcard/")
+        || norm.starts_with("/storage/")
+        || norm.starts_with("/data/local/tmp/");
+    if has_dotdot || is_root_dir || !allowed_prefix {
+        return Err("Chỉ cho phép xoá tệp/thư mục con trong /sdcard, /storage hoặc /data/local/tmp".to_string());
+    }
+    let out = adb::shell(addr, &format!("rm -rf {} 2>&1", adb::shell_quote(norm)), 30_000).await?;
+    let trimmed = out.trim();
+    if !trimmed.is_empty() {
+        return Err(trimmed.to_string());
+    }
+    Ok(String::new())
 }
 
 pub async fn list_apps(addr: &str) -> Result<Vec<String>, String> {

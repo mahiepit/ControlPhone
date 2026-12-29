@@ -42,7 +42,7 @@ pub fn log_error(where_tag: &str, err_msg: &str) {
         let _ = std::fs::remove_file(&file);
     }
     let entry = format!(
-        "===== {} · v3.0.0 (Rust) · {text}\n\n",
+        "===== {} · v3.0.1 (Rust) · {text}\n\n",
         Local::now().format("%Y-%m-%d %H:%M:%S")
     );
     let _ = std::fs::OpenOptions::new()
@@ -90,7 +90,8 @@ fn main() {
     };
 
     std::panic::set_hook(Box::new(|info| {
-        log_error("panic", &info.to_string());
+        let bt = std::backtrace::Backtrace::force_capture();
+        log_error("panic", &format!("{info}\n{bt}"));
     }));
 
     store().load();
@@ -109,8 +110,14 @@ fn main() {
         .expect("Tokio runtime");
     let _rt_guard = rt.enter();
 
+    let icon = std::sync::Arc::new(egui::IconData {
+        rgba: win32::app_icon_rgba_64(),
+        width: 64,
+        height: 64,
+    });
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("ControlPhone")
+        .with_icon(icon)
         .with_inner_size([1500.0, 920.0])
         .with_min_inner_size([900.0, 560.0])
         .with_drag_and_drop(true);

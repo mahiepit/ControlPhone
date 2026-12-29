@@ -17,8 +17,8 @@ use crate::scrcpy::msg;
 use crate::store::store;
 use crate::tr;
 use crate::ui::grid::{
-    drag_touch_step, end_touch_step, norm_in_rect, send_touch, targets_for, TileTexture,
-    TouchDragState,
+    consume_wheel_events, drag_touch_step, end_touch_step, next_touch_seq, norm_in_rect,
+    peek_raw_wheel_notches, send_touch, targets_for, TileTexture, TouchDragState,
 };
 use crate::ui::{icon, icon_btn, styled_btn, BtnKind, Palette};
 use crate::win32;
@@ -39,13 +39,14 @@ pub fn update_viewer_texture(
     ctx: &egui::Context,
     dev: &PhoneDevice,
     v_tex: &mut Option<(String, TileTexture)>,
+    scratch_rgba: &mut Vec<u8>,
 ) {
     if v_tex.as_ref().map(|(id, _)| id != &dev.id).unwrap_or(false) {
         *v_tex = None;
     }
     let Some(fb) = dev.hq_frames() else { return };
-    fb.try_take(|rgba, w, h| {
-        let img = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], rgba);
+    if let Some((w, h)) = fb.take_into(scratch_rgba) {
+        let img = ColorImage::from_rgba_premultiplied([w as usize, h as usize], scratch_rgba);
         match v_tex {
             Some((_, tex)) => {
                 tex.handle.set(img, TextureOptions::LINEAR);
@@ -58,7 +59,7 @@ pub fn update_viewer_texture(
                 *v_tex = Some((dev.id.clone(), TileTexture { handle, w, h }));
             }
         }
-    });
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -75,6 +76,7 @@ pub fn render_viewer(
     touch_state: &mut Option<TouchDragState>,
     shot_busy: &Arc<AtomicBool>,
     hovered_viewer: &mut bool,
+    popup_open: bool,
 ) -> ViewerActionOut {
     let mut out = ViewerActionOut::default();
     *hovered_viewer = false;
@@ -160,9 +162,51 @@ pub fn render_viewer(
         egui::Stroke::new(1.0_f32, pal.line),
     );
 
-    // Thanh nút dưới cùng
-    let bottom_h = 42.0;
-    let body_h = (ui.available_height() - bottom_h).max(160.0);
+    // Đặt chân màn hình lớn bằng TopBottomPanel::bottom trước để không bao giờ bị cắt mất dòng nút thứ 2 khi khung hẹp!
+    egui::TopBottomPanel::bottom("viewer_footer_panel")
+        .frame(
+            egui::Frame::NONE
+                .fill(pal.bg2)
+                .stroke(egui::Stroke::new(1.0_f32, pal.line))
+                .inner_margin(egui::Margin::symmetric(8, 6)),
+        )
+        .show_inside(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.add_enabled_ui(dev.is_some(), |ui| {
+                    if styled_btn(ui, pal, Some("package"), &tr!("Cài APK"), BtnKind::Default)
+                        .on_hover_text(tr!("Cài APK vào máy đang phóng to (đang đồng bộ: cài cho cả nhóm). Có thể kéo thả tệp APK vào cửa sổ."))
+                        .clicked()
+                    {
+                        out.pick_apks = Some(menu_ids.clone());
+                    }
+                    if styled_btn(ui, pal, Some("apps"), &tr!("Ứng dụng"), BtnKind::Default).clicked() {
+                        if let Some(d) = dev {
+                            out.open_apps = Some((vec![d.id.clone()], d.id.clone()));
+                        }
+                    }
+                    if styled_btn(ui, pal, Some("folder"), &tr!("Tệp"), BtnKind::Default).clicked() {
+                        if let Some(d) = dev {
+                            out.open_files = Some(d.id.clone());
+                        }
+                    }
+                    if styled_btn(ui, pal, Some("info"), &tr!("Thông tin"), BtnKind::Default).clicked() {
+                        if let Some(d) = dev {
+                            out.open_info = Some(d.id.clone());
+                        }
+                    }
+                    if styled_btn(ui, pal, Some("monitor"), "scrcpy", BtnKind::Default)
+                        .on_hover_text(tr!("Mở cửa sổ scrcpy gốc"))
+                        .clicked()
+                    {
+                        if let Some(d) = dev {
+                            out.open_scrcpy = Some(d.id.clone());
+                        }
+                    }
+                });
+            });
+        });
+
+    let body_h = ui.available_height().max(160.0);
     let body_w = ui.available_width();
 
     ui.allocate_ui(Vec2::new(body_w, body_h), |ui| {
@@ -171,6 +215,17 @@ pub fn render_viewer(
             let (vw, vh) = v_tex
                 .as_ref()
                 .map(|(_, t)| (t.w.max(1) as f32, t.h.max(1) as f32))
+                .or_else(|| {
+                    dev.and_then(|d| {
+                        let w = d.video_w.load(Ordering::Relaxed);
+                        let h = d.video_h.load(Ordering::Relaxed);
+                        if w > 0 && h > 0 {
+                            Some((w as f32, h as f32))
+                        } else {
+                            None
+                        }
+                    })
+                })
                 .unwrap_or((9.0, 18.5));
             let avail_h = (body_h - 16.0).max(180.0);
             let max_w = (body_w - 64.0).max(180.0);
@@ -252,14 +307,15 @@ pub fn render_viewer(
             }
 
             // Tương tác chuột trên màn hình lớn
-            if scr_resp.hovered() {
+            if !popup_open && scr_resp.hovered() {
                 *hovered_viewer = true;
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                let delta = ui.input(|i| i.smooth_scroll_delta);
-                if delta.y.abs() > 0.5 {
+                let notches = peek_raw_wheel_notches(ui.ctx());
+                if notches.abs() > 0.05 {
+                    consume_wheel_events(ui.ctx());
                     if let Some(pos) = ui.input(|i| i.pointer.hover_pos()) {
                         let (nx, ny) = norm_in_rect(screen_rect, pos, true);
-                        let v = (delta.y / 30.0).clamp(-16.0, 16.0);
+                        let v = notches.clamp(-16.0, 16.0);
                         for t in &targets {
                             if let Some(s) = t.control_session() {
                                 s.scroll(nx, ny, 0.0, v);
@@ -268,13 +324,14 @@ pub fn render_viewer(
                     }
                 }
             }
-            if scr_resp.secondary_clicked() || scr_resp.clicked_by(PointerButton::Extra1) {
+            if !popup_open && (scr_resp.secondary_clicked() || scr_resp.clicked_by(PointerButton::Extra1)) {
                 act_targets(&targets, "back");
             }
-            if scr_resp.middle_clicked() {
+            if !popup_open && scr_resp.middle_clicked() {
                 act_targets(&targets, "home");
             }
-            if dev.is_some()
+            if !popup_open
+                && dev.is_some()
                 && touch_state.is_none()
                 && (scr_resp.drag_started_by(PointerButton::Primary)
                     || (scr_resp.is_pointer_button_down_on()
@@ -284,8 +341,10 @@ pub fn render_viewer(
                     let pinch = ui.input(|i| i.modifiers.alt);
                     let (nx, ny) = norm_in_rect(screen_rect, pos, true);
                     let now = clock_epoch.elapsed().as_secs_f64() * 1000.0;
+                    let seq = next_touch_seq();
                     send_touch(&targets, pinch, msg::ACTION_DOWN, nx, ny);
                     *touch_state = Some(TouchDragState {
+                        seq,
                         targets: targets.clone(),
                         screen_rect,
                         pinch,
@@ -387,51 +446,6 @@ pub fn render_viewer(
             end_touch_step(t, nx, ny, now);
         }
     }
-
-    // Chân màn hình lớn
-    ui.painter().hline(
-        ui.max_rect().x_range(),
-        ui.cursor().top(),
-        egui::Stroke::new(1.0_f32, pal.line),
-    );
-    egui::Frame::NONE
-        .fill(pal.bg2)
-        .inner_margin(egui::Margin::symmetric(8, 6))
-        .show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.add_enabled_ui(dev.is_some(), |ui| {
-                    if styled_btn(ui, pal, Some("package"), &tr!("Cài APK"), BtnKind::Default)
-                        .on_hover_text(tr!("Cài APK vào máy đang phóng to (đang đồng bộ: cài cho cả nhóm). Có thể kéo thả tệp APK vào cửa sổ."))
-                        .clicked()
-                    {
-                        out.pick_apks = Some(menu_ids.clone());
-                    }
-                    if styled_btn(ui, pal, Some("apps"), &tr!("Ứng dụng"), BtnKind::Default).clicked() {
-                        if let Some(d) = dev {
-                            out.open_apps = Some((vec![d.id.clone()], d.id.clone()));
-                        }
-                    }
-                    if styled_btn(ui, pal, Some("folder"), &tr!("Tệp"), BtnKind::Default).clicked() {
-                        if let Some(d) = dev {
-                            out.open_files = Some(d.id.clone());
-                        }
-                    }
-                    if styled_btn(ui, pal, Some("info"), &tr!("Thông tin"), BtnKind::Default).clicked() {
-                        if let Some(d) = dev {
-                            out.open_info = Some(d.id.clone());
-                        }
-                    }
-                    if styled_btn(ui, pal, Some("monitor"), "scrcpy", BtnKind::Default)
-                        .on_hover_text(tr!("Mở cửa sổ scrcpy gốc"))
-                        .clicked()
-                    {
-                        if let Some(d) = dev {
-                            out.open_scrcpy = Some(d.id.clone());
-                        }
-                    }
-                });
-            });
-        });
 
     let _ = Align2::CENTER_CENTER;
     out

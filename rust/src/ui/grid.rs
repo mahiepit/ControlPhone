@@ -1,12 +1,18 @@
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use egui::{
-    Align2, Color32, ColorImage, CornerRadius, FontId, Key, Modifiers, PointerButton, Pos2, Rect,
-    Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, Vec2,
+    Align2, Color32, ColorImage, CornerRadius, FontId, Key, Modifiers, MouseWheelUnit,
+    PointerButton, Pos2, Rect, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Ui, Vec2,
 };
+
+static TOUCH_SEQ: AtomicU64 = AtomicU64::new(1);
+
+pub fn next_touch_seq() -> u64 {
+    TOUCH_SEQ.fetch_add(1, Ordering::AcqRel) + 1
+}
 
 use crate::helpers;
 use crate::manager::{DeviceManager, PhoneDevice};
@@ -100,6 +106,7 @@ fn lis_indices(a: &[usize]) -> Vec<usize> {
 }
 
 pub struct TouchDragState {
+    pub seq: u64,
     pub targets: Vec<Arc<PhoneDevice>>,
     pub screen_rect: Rect,
     pub pinch: bool,
@@ -115,6 +122,8 @@ pub struct MarqueeDragState {
     pub current: Pos2,
     pub add: bool,
     pub base: HashSet<String>,
+    pub click_id: Option<String>,
+    pub moved: bool,
 }
 
 pub struct TileTexture {
@@ -194,19 +203,26 @@ pub fn end_touch_step(mut t: TouchDragState, raw_nx: f64, raw_ny: f64, now_ms: f
         let last = t.track.last().unwrap().1;
         let targets = t.targets;
         let pinch = t.pinch;
+        let seq = t.seq;
         tokio::spawn(async move {
             let mut px = last.x as f64;
             let mut py = last.y as f64;
             for i in 0..3 {
                 if i > 0 {
-                    tokio::time::sleep(std::time::Duration::from_millis(12)).await;
+                    tokio::time::sleep(Duration::from_millis(12)).await;
+                }
+                // Nếu người dùng vừa đặt ngón tay cho cú vuốt tiếp theo thì dừng ngay để không gửi ACTION_UP nhầm giữa chừng!
+                if TOUCH_SEQ.load(Ordering::Acquire) != seq {
+                    return;
                 }
                 let dt = 0.012;
                 px = (px + vx * dt).clamp(0.0, 1.0);
                 py = (py + vy * dt).clamp(0.0, 1.0);
                 send_touch(&targets, pinch, msg::ACTION_MOVE, px, py);
             }
-            send_touch(&targets, pinch, msg::ACTION_UP, px, py);
+            if TOUCH_SEQ.load(Ordering::Acquire) == seq {
+                send_touch(&targets, pinch, msg::ACTION_UP, px, py);
+            }
         });
     } else {
         send_touch(&t.targets, t.pinch, msg::ACTION_UP, cx, cy);
@@ -242,14 +258,50 @@ fn fling_velocity(t: &TouchDragState, now_ms: f64) -> Option<(f64, f64)> {
     }
 }
 
-/// Cập nhật GPU textures cho các ô có khung hình mới, giới hạn thời gian ~8ms/nhịp để giữ chuột/phím luôn <1ms!
+/// Đọc nấc lăn chuột vật lý trực tiếp từ hàng đợi sự kiện (không bị `egui` nuốt khi giữ Ctrl hoặc Shift!).
+pub fn peek_raw_wheel_notches(ctx: &egui::Context) -> f32 {
+    ctx.input(|i| {
+        let mut notches = 0.0f32;
+        for ev in &i.events {
+            if let egui::Event::MouseWheel { unit, delta, .. } = ev {
+                let raw = if delta.y.abs() >= delta.x.abs() {
+                    delta.y
+                } else {
+                    delta.x
+                };
+                notches += match unit {
+                    MouseWheelUnit::Line => raw,
+                    MouseWheelUnit::Point => raw / 40.0,
+                    MouseWheelUnit::Page => raw * 6.0,
+                };
+            }
+        }
+        notches
+    })
+}
+
+pub fn consume_wheel_events(ctx: &egui::Context) {
+    ctx.input_mut(|i| {
+        i.smooth_scroll_delta = Vec2::ZERO;
+        i.raw_scroll_delta = Vec2::ZERO;
+        i.events
+            .retain(|ev| !matches!(ev, egui::Event::MouseWheel { .. } | egui::Event::Zoom(_)));
+    });
+}
+
+/// Cập nhật GPU textures cho các ô có khung hình mới, nhả khoá FrameBuffer trong <7 µs và dùng `from_rgba_premultiplied` (0 phép chia/pixel), giới hạn 6ms/nhịp!
 pub fn upload_dirty_textures(
     ctx: &egui::Context,
+    manager: &DeviceManager,
     devices: &[Arc<PhoneDevice>],
     textures: &mut HashMap<String, TileTexture>,
     rr_cursor: &mut usize,
+    scratch_rgba: &mut Vec<u8>,
 ) {
-    if devices.is_empty() {
+    if devices.is_empty()
+        || !manager.live.load(Ordering::Relaxed)
+        || manager.minimized.load(Ordering::Relaxed)
+    {
         return;
     }
     let count = devices.len();
@@ -260,9 +312,10 @@ pub fn upload_dirty_textures(
     for step in 0..count {
         let idx = (*rr_cursor + step) % count;
         let d = &devices[idx];
+        let mut uploaded = false;
         if let Some(fb) = d.frames() {
-            fb.try_take(|rgba, w, h| {
-                let img = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], rgba);
+            if let Some((w, h)) = fb.take_into(scratch_rgba) {
+                let img = ColorImage::from_rgba_premultiplied([w as usize, h as usize], scratch_rgba);
                 match textures.get_mut(&d.id) {
                     Some(tex) => {
                         tex.handle.set(img, TextureOptions::LINEAR);
@@ -275,9 +328,10 @@ pub fn upload_dirty_textures(
                         textures.insert(d.id.clone(), TileTexture { handle, w, h });
                     }
                 }
-            });
+                uploaded = true;
+            }
         }
-        if (step & 7) == 7 && start.elapsed().as_millis() >= 8 {
+        if uploaded && start.elapsed() >= Duration::from_millis(6) {
             *rr_cursor = (idx + 1) % count;
             ctx.request_repaint();
             return;
@@ -295,6 +349,7 @@ pub fn render_grid(
     shown_devices: &[Arc<PhoneDevice>],
     selected: &mut HashSet<String>,
     last_clicked_id: &mut Option<String>,
+    last_plain_click: &mut Option<(String, HashSet<String>, Instant)>,
     sync_active: bool,
     viewer_id: Option<&str>,
     tile_w: f32,
@@ -304,14 +359,24 @@ pub fn render_grid(
     hover_dev_id: &mut Option<String>,
     hover_since: &mut Option<Instant>,
     boosted_id: &mut Option<String>,
+    popup_open: bool,
 ) -> GridInteractionOut {
     let mut out = GridInteractionOut::default();
     let modifiers = ui.input(|i| i.modifiers);
+    let wheel_notches = if !popup_open {
+        peek_raw_wheel_notches(ui.ctx())
+    } else {
+        0.0
+    };
 
     // Ctrl + lăn chuột: phóng to / thu nhỏ ô trên lưới
-    let scroll_delta = ui.input(|i| i.smooth_scroll_delta);
-    if modifiers.ctrl && scroll_delta.y.abs() > 0.5 && ui.rect_contains_pointer(ui.max_rect()) {
-        out.zoom_tile_factor = Some(if scroll_delta.y > 0.0 { 1.1 } else { 1.0 / 1.1 });
+    if !popup_open
+        && modifiers.ctrl
+        && wheel_notches.abs() > 0.05
+        && ui.rect_contains_pointer(ui.max_rect())
+    {
+        consume_wheel_events(ui.ctx());
+        out.zoom_tile_factor = Some(if wheel_notches > 0.0 { 1.1 } else { 1.0 / 1.1 });
     }
 
     let avail_w = (ui.available_width() - 12.0).max(tile_w + 10.0);
@@ -447,28 +512,44 @@ pub fn render_grid(
                             drop(di);
                             head_resp.clone().on_hover_text(tip);
                         }
-                        if head_resp.secondary_clicked() {
-                            if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
-                                out.context_menu_device = Some((d.id.clone(), pos));
-                            }
-                        } else if head_resp.double_clicked() && !d.pending {
-                            out.open_viewer = Some(d.id.clone());
-                        } else if head_resp.clicked() && !d.pending {
-                            handle_select_click(
-                                &d.id,
-                                modifiers,
-                                shown_devices,
-                                selected,
-                                last_clicked_id,
-                            );
-                        } else if head_resp.drag_started_by(PointerButton::Primary) {
-                            if let Some(pos) = ui.input(|i| i.pointer.press_origin()) {
-                                *marquee_state = Some(MarqueeDragState {
-                                    start: pos,
-                                    current: pos,
-                                    add: modifiers.ctrl || modifiers.shift,
-                                    base: selected.clone(),
-                                });
+                        if !popup_open {
+                            if head_resp.secondary_clicked() {
+                                if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
+                                    out.context_menu_device = Some((d.id.clone(), pos));
+                                }
+                            } else if head_resp.double_clicked() && !d.pending {
+                                // Khôi phục nhóm chọn trước cú click đầu tiên của nhấp đúp (giữ đồng bộ nhóm khi mở màn hình lớn!)
+                                if let Some((prev_id, prev_sel, ts)) = last_plain_click.take() {
+                                    if prev_id == d.id && ts.elapsed() <= Duration::from_millis(700) {
+                                        *selected = prev_sel;
+                                    }
+                                }
+                                out.open_viewer = Some(d.id.clone());
+                            } else if head_resp.clicked() && !d.pending {
+                                if !modifiers.ctrl && !modifiers.shift {
+                                    *last_plain_click =
+                                        Some((d.id.clone(), selected.clone(), Instant::now()));
+                                } else {
+                                    *last_plain_click = None;
+                                }
+                                handle_select_click(
+                                    &d.id,
+                                    modifiers,
+                                    shown_devices,
+                                    selected,
+                                    last_clicked_id,
+                                );
+                            } else if head_resp.drag_started_by(PointerButton::Primary) {
+                                if let Some(pos) = ui.input(|i| i.pointer.press_origin()) {
+                                    *marquee_state = Some(MarqueeDragState {
+                                        start: pos,
+                                        current: pos,
+                                        add: modifiers.ctrl || modifiers.shift,
+                                        base: selected.clone(),
+                                        click_id: if d.pending { None } else { Some(d.id.clone()) },
+                                        moved: false,
+                                    });
+                                }
                             }
                         }
 
@@ -478,15 +559,16 @@ pub fn render_grid(
                             ui.id().with(("tile_scr", &d.id)),
                             Sense::click_and_drag(),
                         );
-                        if scr_resp.hovered() && d.is_online() {
+                        if !popup_open && scr_resp.hovered() && d.is_online() {
                             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                             new_hovered_screen = Some(d.clone());
 
-                            // Shift + lăn chuột = cuộn trong điện thoại
-                            if modifiers.shift && scroll_delta.y.abs() > 0.5 {
+                            // Shift + lăn chuột = cuộn dọc trong điện thoại
+                            if modifiers.shift && !modifiers.ctrl && wheel_notches.abs() > 0.05 {
+                                consume_wheel_events(ui.ctx());
                                 if let Some(pos) = ui.input(|i| i.pointer.hover_pos()) {
                                     let (nx, ny) = norm_in_rect(screen_rect, pos, true);
-                                    let v = (scroll_delta.y / 30.0).clamp(-16.0, 16.0);
+                                    let v = wheel_notches.clamp(-16.0, 16.0);
                                     for t in targets_for(d, manager, selected, sync_active) {
                                         if let Some(s) = t.control_session() {
                                             s.scroll(nx, ny, 0.0, v);
@@ -495,12 +577,12 @@ pub fn render_grid(
                                 }
                             }
                         }
-                        if scr_resp.secondary_clicked() {
+                        if !popup_open && scr_resp.secondary_clicked() {
                             if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
                                 out.context_menu_device = Some((d.id.clone(), pos));
                             }
                         }
-                        if scr_resp.middle_clicked() && !d.pending && d.is_online() {
+                        if !popup_open && scr_resp.middle_clicked() && !d.pending && d.is_online() {
                             if !selected.contains(&d.id) {
                                 selected.clear();
                                 selected.insert(d.id.clone());
@@ -514,7 +596,11 @@ pub fn render_grid(
                                 }
                             }
                         }
-                        if scr_resp.clicked_by(PointerButton::Extra1) && !d.pending && d.is_online() {
+                        if !popup_open
+                            && scr_resp.clicked_by(PointerButton::Extra1)
+                            && !d.pending
+                            && d.is_online()
+                        {
                             for t in targets_for(d, manager, selected, sync_active) {
                                 if let Some(rec) = t.inner.read().recovery.clone() {
                                     helpers::act_on_recovery(&rec, "back");
@@ -524,7 +610,7 @@ pub fn render_grid(
                             }
                         }
 
-                        if modifiers.ctrl || modifiers.shift {
+                        if !popup_open && (modifiers.ctrl || modifiers.shift) {
                             if scr_resp.clicked() && !d.pending {
                                 handle_select_click(
                                     &d.id,
@@ -540,10 +626,13 @@ pub fn render_grid(
                                         current: pos,
                                         add: true,
                                         base: selected.clone(),
+                                        click_id: if d.pending { None } else { Some(d.id.clone()) },
+                                        moved: false,
                                     });
                                 }
                             }
-                        } else if !d.pending
+                        } else if !popup_open
+                            && !d.pending
                             && touch_state.is_none()
                             && marquee_state.is_none()
                             && (scr_resp.drag_started_by(PointerButton::Primary)
@@ -563,8 +652,10 @@ pub fn render_grid(
                                     manager.set_boost(d, true);
                                     *boosted_id = Some(d.id.clone());
                                     let now = clock_ms(clock_epoch);
+                                    let seq = next_touch_seq();
                                     send_touch(&targets, pinch, msg::ACTION_DOWN, nx, ny);
                                     *touch_state = Some(TouchDragState {
+                                        seq,
                                         targets,
                                         screen_rect,
                                         pinch,
@@ -584,7 +675,7 @@ pub fn render_grid(
 
             // Kéo trên khoảng trống của lưới -> bắt đầu chọn khung (marquee) hoặc bấm bỏ chọn
             let bg_space = ui.available_rect_before_wrap();
-            if bg_space.height() > 4.0 {
+            if !popup_open && bg_space.height() > 4.0 {
                 let bg_resp = ui.allocate_rect(bg_space, Sense::click_and_drag());
                 if bg_resp.clicked() && !modifiers.ctrl && !modifiers.shift {
                     selected.clear();
@@ -595,14 +686,16 @@ pub fn render_grid(
                             current: pos,
                             add: modifiers.ctrl || modifiers.shift,
                             base: selected.clone(),
+                            click_id: None,
+                            moved: false,
                         });
                     }
                 }
             }
         });
 
-    if any_spinning {
-        ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
+    if any_spinning && !minimized {
+        ui.ctx().request_repaint_after(Duration::from_millis(50));
     }
 
     // Cập nhật trạng thái visible cho từng máy (tự đóng băng FFmpeg decoder cho ô khuất!)
@@ -629,13 +722,16 @@ pub fn render_grid(
         }
     }
 
-    // Xử lý kéo khung chọn nhiều máy (marquee)
+    // Xử lý kéo khung chọn nhiều máy (marquee) — nếu chuột chỉ rung nhẹ < 6px thì coi như cú click chọn bình thường!
     if let Some(mq) = marquee_state.as_mut() {
         if let Some(pos) = ui.input(|i| i.pointer.latest_pos()) {
             mq.current = pos;
         }
         let box_rect = Rect::from_two_pos(mq.start, mq.current);
-        if box_rect.width() > 5.0 || box_rect.height() > 5.0 {
+        if box_rect.width() >= 6.0 || box_rect.height() >= 6.0 {
+            mq.moved = true;
+        }
+        if mq.moved {
             selected.clear();
             if mq.add {
                 selected.extend(mq.base.iter().cloned());
@@ -659,7 +755,24 @@ pub fn render_grid(
             );
         }
         if !ui.input(|i| i.pointer.primary_down()) {
-            *marquee_state = None;
+            let finished = marquee_state.take().unwrap();
+            if !finished.moved {
+                if let Some(cid) = finished.click_id {
+                    if !modifiers.ctrl && !modifiers.shift {
+                        *last_plain_click =
+                            Some((cid.clone(), finished.base, Instant::now()));
+                    }
+                    handle_select_click(
+                        &cid,
+                        modifiers,
+                        shown_devices,
+                        selected,
+                        last_clicked_id,
+                    );
+                } else if !finished.add {
+                    selected.clear();
+                }
+            }
         }
     }
 

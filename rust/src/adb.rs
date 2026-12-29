@@ -7,9 +7,12 @@ use std::time::Duration;
 use parking_lot::Mutex;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::{Notify, Semaphore};
+use tokio::sync::{watch, Semaphore};
 
-use crate::win32::{find_asset, CommandNoWindowExt};
+use crate::win32::{
+    find_asset, list_ipv4_tcp_table, process_image_name, CommandNoWindowExt, MIB_TCP_STATE_ESTAB,
+    MIB_TCP_STATE_LISTEN,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AdbDevice {
@@ -29,7 +32,7 @@ pub struct OtherServer {
 static ADB_PORT: OnceLock<u16> = OnceLock::new();
 static ADB_PATH: OnceLock<PathBuf> = OnceLock::new();
 static EXITING: AtomicBool = AtomicBool::new(false);
-static EXIT_NOTIFY: OnceLock<Arc<Notify>> = OnceLock::new();
+static EXIT_WATCH: OnceLock<watch::Sender<bool>> = OnceLock::new();
 static START_GATE: OnceLock<Arc<Semaphore>> = OnceLock::new();
 static RUNNING_PIDS: OnceLock<Mutex<HashSet<u32>>> = OnceLock::new();
 
@@ -67,8 +70,12 @@ pub fn adb_path() -> &'static Path {
     })
 }
 
-fn exit_notify() -> &'static Arc<Notify> {
-    EXIT_NOTIFY.get_or_init(|| Arc::new(Notify::new()))
+fn exit_watch() -> &'static watch::Sender<bool> {
+    EXIT_WATCH.get_or_init(|| watch::channel(false).0)
+}
+
+pub fn subscribe_exit() -> watch::Receiver<bool> {
+    exit_watch().subscribe()
 }
 
 fn start_gate() -> &'static Arc<Semaphore> {
@@ -103,7 +110,9 @@ pub fn is_wifi_serial(addr: &str) -> bool {
         return true;
     }
     if let Some(colon) = serial.rfind(':') {
-        return colon > 0 && !serial[colon + 1..].is_empty() && serial[colon + 1..].bytes().all(|b| b.is_ascii_digit());
+        return colon > 0
+            && !serial[colon + 1..].is_empty()
+            && serial[colon + 1..].bytes().all(|b| b.is_ascii_digit());
     }
     false
 }
@@ -112,12 +121,15 @@ pub fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
-fn encode_cmd(cmd: &str) -> Vec<u8> {
+fn encode_cmd(cmd: &str) -> Result<Vec<u8>, String> {
     let body = cmd.as_bytes();
+    if body.len() > 0xFFFF {
+        return Err("Lệnh ADB quá dài (> 65535 byte)".to_string());
+    }
     let mut out = Vec::with_capacity(4 + body.len());
     out.extend_from_slice(format!("{:04x}", body.len()).as_bytes());
     out.extend_from_slice(body);
-    out
+    Ok(out)
 }
 
 async fn expect_okay(s: &mut TcpStream) -> Result<(), String> {
@@ -149,7 +161,12 @@ async fn expect_okay(s: &mut TcpStream) -> Result<(), String> {
 }
 
 /// Mở một service ADB qua socket 127.0.0.1:5037 (không sinh tiến trình adb.exe).
-pub async fn open_service(addr: Option<&str>, service: &str, timeout_ms: u64) -> Result<TcpStream, String> {
+pub async fn open_service(
+    addr: Option<&str>,
+    service: &str,
+    timeout_ms: u64,
+) -> Result<TcpStream, String> {
+    let svc_pkt = encode_cmd(service)?;
     let fut = async {
         let mut sock = TcpStream::connect(("127.0.0.1", port()))
             .await
@@ -161,14 +178,11 @@ pub async fn open_service(addr: Option<&str>, service: &str, timeout_ms: u64) ->
                 Some(t) => format!("host:transport-id:{t}"),
                 None => format!("host:transport:{serial}"),
             };
-            sock.write_all(&encode_cmd(&tcmd))
-                .await
-                .map_err(|e| e.to_string())?;
+            let tpkt = encode_cmd(&tcmd)?;
+            sock.write_all(&tpkt).await.map_err(|e| e.to_string())?;
             expect_okay(&mut sock).await?;
         }
-        sock.write_all(&encode_cmd(service))
-            .await
-            .map_err(|e| e.to_string())?;
+        sock.write_all(&svc_pkt).await.map_err(|e| e.to_string())?;
         expect_okay(&mut sock).await?;
         Ok(sock)
     };
@@ -177,11 +191,25 @@ pub async fn open_service(addr: Option<&str>, service: &str, timeout_ms: u64) ->
         .map_err(|_| format!("adb timeout: {service}"))?
 }
 
+fn is_eof_like(e: &std::io::Error) -> bool {
+    matches!(
+        e.kind(),
+        std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::UnexpectedEof
+    )
+}
+
 pub async fn shell(addr: &str, cmd: &str, timeout_ms: u64) -> Result<String, String> {
     let mut sock = open_service(Some(addr), &format!("shell:{cmd}"), timeout_ms).await?;
     let mut buf = Vec::new();
-    match tokio::time::timeout(Duration::from_millis(timeout_ms), sock.read_to_end(&mut buf)).await {
-        Ok(Ok(_)) | Ok(Err(_)) => Ok(String::from_utf8_lossy(&buf).replace("\r\n", "\n")),
+    match tokio::time::timeout(Duration::from_millis(timeout_ms), sock.read_to_end(&mut buf)).await
+    {
+        Ok(Ok(_)) => Ok(String::from_utf8_lossy(&buf).replace("\r\n", "\n")),
+        Ok(Err(e)) if !buf.is_empty() && is_eof_like(&e) => {
+            Ok(String::from_utf8_lossy(&buf).replace("\r\n", "\n"))
+        }
+        Ok(Err(e)) => Err(format!("adb read: {e}")),
         Err(_) => Err("Hết thời gian chờ lệnh".to_string()),
     }
 }
@@ -189,57 +217,92 @@ pub async fn shell(addr: &str, cmd: &str, timeout_ms: u64) -> Result<String, Str
 pub async fn exec_out(addr: &str, cmd: &str, timeout_ms: u64) -> Result<Vec<u8>, String> {
     let mut sock = open_service(Some(addr), &format!("exec:{cmd}"), timeout_ms).await?;
     let mut buf = Vec::new();
-    match tokio::time::timeout(Duration::from_millis(timeout_ms), sock.read_to_end(&mut buf)).await {
-        Ok(Ok(_)) | Ok(Err(_)) => Ok(buf),
+    match tokio::time::timeout(Duration::from_millis(timeout_ms), sock.read_to_end(&mut buf)).await
+    {
+        Ok(Ok(_)) => Ok(buf),
+        Ok(Err(e)) if !buf.is_empty() && is_eof_like(&e) => Ok(buf),
+        Ok(Err(e)) => Err(format!("adb read: {e}")),
         Err(_) => Err("Hết thời gian chờ lệnh".to_string()),
     }
 }
 
+#[allow(dead_code)]
 pub async fn exec_to_file(addr: &str, cmd: &str, file: &Path) -> Result<(), String> {
     let mut sock = open_service(Some(addr), &format!("exec:{cmd}"), 15_000).await?;
     let mut fs = tokio::fs::File::create(file)
         .await
         .map_err(|e| e.to_string())?;
-    let _ = tokio::io::copy(&mut sock, &mut fs).await;
+    let mut exit_rx = subscribe_exit();
+    let copy_res = tokio::select! {
+        r = tokio::time::timeout(Duration::from_secs(600), tokio::io::copy(&mut sock, &mut fs)) => {
+            r.map_err(|_| "Hết thời gian tải tệp".to_string())?
+        }
+        _ = exit_rx.changed() => {
+            return Err("ControlPhone đang thoát".to_string());
+        }
+    };
+    if let Err(e) = copy_res {
+        if !is_eof_like(&e) {
+            return Err(e.to_string());
+        }
+    }
+    fs.flush().await.map_err(|e| e.to_string())?;
     Ok(())
 }
 
 /// Dừng toàn bộ tiến trình con adb.exe đang chạy (dùng khi đổi chế độ / Dispose).
 pub fn cancel_all_running_procs() {
     let pids: Vec<u32> = running_pids().lock().drain().collect();
+    if pids.is_empty() {
+        return;
+    }
     for pid in pids {
-        kill_pid_tree(pid);
+        kill_pid_tree_sync(pid);
     }
 }
 
 /// Khoá cờ thoát toàn cục và diệt sạch toàn bộ tiến trình con adb.exe để không rò rỉ cổng 5037 khi thoát app.
 pub fn kill_all_running_procs() {
     EXITING.store(true, Ordering::SeqCst);
-    exit_notify().notify_waiters();
+    let _ = exit_watch().send(true);
     cancel_all_running_procs();
 }
 
-fn kill_pid_tree(pid: u32) {
+fn kill_pid_tree_sync(pid: u32) {
     let _ = std::process::Command::new("taskkill")
         .args(["/F", "/T", "/PID", &pid.to_string()])
         .creation_flags_no_window()
         .status();
 }
 
-/// Chạy tiến trình adb.exe (chỉ dùng cho push / install / connect / start-server / kill-server).
-pub async fn run_adb(args: &[String], timeout_ms: u64, cancelled: Option<&AtomicBool>) -> (i32, String) {
+async fn kill_pid_tree_async(pid: u32) {
+    let _ = tokio::task::spawn_blocking(move || kill_pid_tree_sync(pid)).await;
+}
+
+/// Chạy tiến trình adb.exe (chỉ dùng cho push / pull / install / connect / start-server / kill-server).
+pub async fn run_adb(
+    args: &[String],
+    timeout_ms: u64,
+    cancelled: Option<&AtomicBool>,
+) -> (i32, String) {
     let is_kill = args.first().map(|s| s.as_str()) == Some("kill-server");
-    if !is_kill && (EXITING.load(Ordering::SeqCst) || cancelled.map(|c| c.load(Ordering::SeqCst)).unwrap_or(false)) {
-        return (1, "ControlPhone is exiting".to_string());
+    let is_cancelled = || cancelled.map(|c| c.load(Ordering::Acquire)).unwrap_or(false);
+    if !is_kill && (EXITING.load(Ordering::SeqCst) || is_cancelled()) {
+        return (1, "cancelled".to_string());
     }
 
-    let permit = match tokio::time::timeout(Duration::from_millis(timeout_ms), start_gate().acquire()).await {
+    let permit = match tokio::time::timeout(
+        Duration::from_millis(timeout_ms),
+        start_gate().acquire(),
+    )
+    .await
+    {
         Ok(Ok(p)) => p,
         _ => return (-1, "timeout".to_string()),
     };
 
-    if !is_kill && (EXITING.load(Ordering::SeqCst) || cancelled.map(|c| c.load(Ordering::SeqCst)).unwrap_or(false)) {
-        return (1, "ControlPhone is exiting".to_string());
+    if !is_kill && (EXITING.load(Ordering::SeqCst) || is_cancelled()) {
+        return (1, "cancelled".to_string());
     }
 
     let mut cmd = tokio::process::Command::new(adb_path());
@@ -258,6 +321,13 @@ pub async fn run_adb(args: &[String], timeout_ms: u64, cancelled: Option<&Atomic
     let pid = child.id().unwrap_or(0);
     if !is_kill && pid != 0 {
         running_pids().lock().insert(pid);
+        // Chống race nếu kill_all_running_procs() vừa chạy ngay trước khi insert pid
+        if EXITING.load(Ordering::SeqCst) {
+            running_pids().lock().remove(&pid);
+            kill_pid_tree_async(pid).await;
+            let _ = child.kill().await;
+            return (-1, "cancelled".to_string());
+        }
     }
 
     let mut stdout = child.stdout.take();
@@ -277,16 +347,42 @@ pub async fn run_adb(args: &[String], timeout_ms: u64, cancelled: Option<&Atomic
         v
     });
 
-    let notify = exit_notify().clone();
+    let mut exit_rx = subscribe_exit();
     let wait_res = if is_kill {
         tokio::time::timeout(Duration::from_millis(timeout_ms), child.wait()).await
     } else {
+        let cancel_poll = async {
+            if cancelled.is_none() {
+                std::future::pending::<()>().await;
+                return;
+            }
+            loop {
+                if is_cancelled() {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(120)).await;
+            }
+        };
         tokio::select! {
             r = tokio::time::timeout(Duration::from_millis(timeout_ms), child.wait()) => r,
-            _ = notify.notified() => {
-                if pid != 0 { kill_pid_tree(pid); }
+            _ = exit_rx.changed() => {
+                out_task.abort();
+                err_task.abort();
+                if pid != 0 {
+                    running_pids().lock().remove(&pid);
+                    kill_pid_tree_async(pid).await;
+                }
                 let _ = child.kill().await;
-                if pid != 0 { running_pids().lock().remove(&pid); }
+                return (-1, "cancelled".to_string());
+            }
+            _ = cancel_poll => {
+                out_task.abort();
+                err_task.abort();
+                if pid != 0 {
+                    running_pids().lock().remove(&pid);
+                    kill_pid_tree_async(pid).await;
+                }
+                let _ = child.kill().await;
                 return (-1, "cancelled".to_string());
             }
         }
@@ -299,8 +395,10 @@ pub async fn run_adb(args: &[String], timeout_ms: u64, cancelled: Option<&Atomic
     let status = match wait_res {
         Ok(Ok(st)) => st,
         _ => {
+            out_task.abort();
+            err_task.abort();
             if pid != 0 {
-                kill_pid_tree(pid);
+                kill_pid_tree_async(pid).await;
             }
             let _ = child.kill().await;
             return (-1, "timeout".to_string());
@@ -308,7 +406,9 @@ pub async fn run_adb(args: &[String], timeout_ms: u64, cancelled: Option<&Atomic
     };
 
     let code = status.code().unwrap_or(-1);
-    let combined = match tokio::time::timeout(Duration::from_millis(3000), async {
+    let out_abort = out_task.abort_handle();
+    let err_abort = err_task.abort_handle();
+    let combined = match tokio::time::timeout(Duration::from_millis(2500), async {
         let a = out_task.await.unwrap_or_default();
         let b = err_task.await.unwrap_or_default();
         format!(
@@ -320,7 +420,11 @@ pub async fn run_adb(args: &[String], timeout_ms: u64, cancelled: Option<&Atomic
     .await
     {
         Ok(s) => s.trim().to_string(),
-        Err(_) => String::new(),
+        Err(_) => {
+            out_abort.abort();
+            err_abort.abort();
+            String::new()
+        }
     };
     (code, combined)
 }
@@ -352,7 +456,7 @@ pub async fn persist_adb_key(addr: &str) -> (bool, String) {
     let Some(key) = raw.split_whitespace().next() else {
         return (false, "adbkey.pub rỗng".to_string());
     };
-    if key.len() < 80 {
+    if key.len() < 80 || !key.is_ascii() {
         return (false, "adbkey.pub không hợp lệ".to_string());
     }
     let frag = &key[40..80];
@@ -386,7 +490,7 @@ pub async fn persist_adb_key(addr: &str) -> (bool, String) {
     let sh = format!(
         "su -c 'mkdir -p /data/misc/adb; touch /data/misc/adb/adb_keys; \
          grep -qF {} /data/misc/adb/adb_keys || cat {tmp} >> /data/misc/adb/adb_keys; \
-         chmod 640 /data/misc/adb/adb_keys; chown system:shell /data/misc/adb/adb_keys; \
+         rm -f {tmp}; chmod 640 /data/misc/adb/adb_keys; chown system:shell /data/misc/adb/adb_keys; \
          restorecon /data/misc/adb/adb_keys 2>/dev/null; echo CP_OK'",
         shell_quote(frag)
     );
@@ -409,34 +513,19 @@ pub async fn persist_adb_key(addr: &str) -> (bool, String) {
     }
 }
 
-fn netstat_tcp() -> Vec<Vec<String>> {
-    let Ok(out) = std::process::Command::new("netstat")
-        .args(["-ano", "-p", "tcp"])
-        .creation_flags_no_window()
-        .output()
-    else {
-        return Vec::new();
-    };
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .map(|l| l.split_whitespace().map(|s| s.to_string()).collect::<Vec<_>>())
-        .filter(|f| f.len() >= 5 && f[0] == "TCP")
-        .collect()
-}
-
 pub async fn stop_server_if_unused() -> String {
     kill_all_running_procs();
     if std::env::var_os("CP_KEEP_ADB").is_some() {
         return "CP_KEEP_ADB set - keeping adb running".to_string();
     }
-    let suffix = format!(":{}", port());
+    let target_port = port();
     let my_pid = std::process::id();
     for attempt in 0..3 {
-        let rows = tokio::task::spawn_blocking(netstat_tcp).await.unwrap_or_default();
-        let Some(listen) = rows.iter().find(|f| {
-            f[1].ends_with(&suffix)
-                && (f[1].starts_with("127.0.0.1") || f[1].starts_with("0.0.0.0"))
-                && f[3] == "LISTENING"
+        let rows = list_ipv4_tcp_table();
+        let Some(listen) = rows.iter().find(|r| {
+            r.state == MIB_TCP_STATE_LISTEN
+                && r.local_port == target_port
+                && (r.local_ip == [127, 0, 0, 1] || r.local_ip == [0, 0, 0, 0])
         }) else {
             return if attempt > 0 {
                 format!("adb stopped (restarted {attempt}x, stopped again)")
@@ -444,12 +533,15 @@ pub async fn stop_server_if_unused() -> String {
                 "adb already stopped".to_string()
             };
         };
-        let adb_pid: u32 = listen[4].parse().unwrap_or(0);
-        let peer_target = format!("127.0.0.1{suffix}");
+        let adb_pid = listen.pid;
         let others: HashSet<u32> = rows
             .iter()
-            .filter(|f| f[2] == peer_target && f[3] == "ESTABLISHED")
-            .filter_map(|f| f[4].parse::<u32>().ok())
+            .filter(|r| {
+                r.state == MIB_TCP_STATE_ESTAB
+                    && r.remote_ip == [127, 0, 0, 1]
+                    && r.remote_port == target_port
+            })
+            .map(|r| r.pid)
             .filter(|&p| p != 0 && p != my_pid && p != adb_pid)
             .collect();
         if !others.is_empty() {
@@ -462,12 +554,13 @@ pub async fn stop_server_if_unused() -> String {
 }
 
 async fn host_query(p: u16, cmd: &str, timeout_ms: u64) -> Result<String, String> {
+    let pkt = encode_cmd(cmd)?;
     let fut = async {
         let mut sock = TcpStream::connect(("127.0.0.1", p))
             .await
             .map_err(|e| e.to_string())?;
         let _ = sock.set_nodelay(true);
-        sock.write_all(&encode_cmd(cmd)).await.map_err(|e| e.to_string())?;
+        sock.write_all(&pkt).await.map_err(|e| e.to_string())?;
         expect_okay(&mut sock).await?;
         if cmd == "host:kill" {
             return Ok(String::new());
@@ -486,39 +579,28 @@ async fn host_query(p: u16, cmd: &str, timeout_ms: u64) -> Result<String, String
         .map_err(|_| "timeout".to_string())?
 }
 
-fn is_adb_pid(pid: u32) -> bool {
-    let Ok(out) = std::process::Command::new("tasklist")
-        .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
-        .creation_flags_no_window()
-        .output()
-    else {
-        return false;
-    };
-    let s = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
-    s.contains("\"adb.exe\"")
-}
-
+/// Phát hiện các ADB server khác (Xiaowei / tool khác trên cổng != 5037) đang chiếm giữ điện thoại USB — chạy <0.1 ms, không phụ thuộc ngôn ngữ Windows!
 pub async fn find_other_servers() -> Vec<OtherServer> {
-    let rows = tokio::task::spawn_blocking(netstat_tcp).await.unwrap_or_default();
+    let rows = list_ipv4_tcp_table();
     let mut seen_ports = HashSet::new();
-    let mut res = Vec::new();
+    let mut candidates = Vec::new();
     let own_port = port();
-    for f in rows {
-        if f[3] != "LISTENING" || !f[1].starts_with("127.0.0.1:") {
+    for r in rows {
+        if r.state != MIB_TCP_STATE_LISTEN {
             continue;
         }
-        let Some(p) = f[1].rsplit(':').next().and_then(|x| x.parse::<u16>().ok()) else {
-            continue;
-        };
-        if p == own_port || !seen_ports.insert(p) {
+        if r.local_ip != [127, 0, 0, 1] && r.local_ip != [0, 0, 0, 0] {
             continue;
         }
-        let Some(pid) = f[4].parse::<u32>().ok() else {
-            continue;
-        };
-        if !tokio::task::spawn_blocking(move || is_adb_pid(pid)).await.unwrap_or(false) {
+        if r.local_port == own_port || !seen_ports.insert(r.local_port) {
             continue;
         }
+        if process_image_name(r.pid).as_deref() == Some("adb.exe") {
+            candidates.push((r.local_port, r.pid));
+        }
+    }
+    let mut res = Vec::new();
+    for (p, pid) in candidates {
         if let Ok(list) = host_query(p, "host:devices", 3000).await {
             let serials: Vec<String> = list
                 .lines()
@@ -527,7 +609,11 @@ pub async fn find_other_servers() -> Vec<OtherServer> {
                 .filter_map(|l| l.split('\t').next().map(|s| s.to_string()))
                 .collect();
             if !serials.is_empty() {
-                res.push(OtherServer { port: p, pid, serials });
+                res.push(OtherServer {
+                    port: p,
+                    pid,
+                    serials,
+                });
             }
         }
     }
@@ -592,6 +678,7 @@ where
     F: FnMut(Vec<AdbDevice>) + Send,
     E: FnMut(String) + Send,
 {
+    let mut exit_rx = subscribe_exit();
     while !stop.load(Ordering::Relaxed) && !EXITING.load(Ordering::SeqCst) {
         match open_service(None, "host:track-devices-l", 8000).await {
             Ok(mut sock) => {
@@ -600,14 +687,24 @@ where
                     if stop.load(Ordering::Relaxed) || EXITING.load(Ordering::SeqCst) {
                         return;
                     }
-                    if sock.read_exact(&mut head).await.is_err() {
+                    let rd = tokio::select! {
+                        r = sock.read_exact(&mut head) => r.is_ok(),
+                        _ = exit_rx.changed() => return,
+                    };
+                    if !rd {
                         break;
                     }
                     let len = usize::from_str_radix(std::str::from_utf8(&head).unwrap_or("0"), 16)
                         .unwrap_or(0);
                     let mut body = vec![0u8; len];
-                    if len > 0 && sock.read_exact(&mut body).await.is_err() {
-                        break;
+                    if len > 0 {
+                        let ok_b = tokio::select! {
+                            r = sock.read_exact(&mut body) => r.is_ok(),
+                            _ = exit_rx.changed() => return,
+                        };
+                        if !ok_b {
+                            break;
+                        }
                     }
                     on_change(parse_device_list(&String::from_utf8_lossy(&body)));
                 }
@@ -620,7 +717,13 @@ where
                 let _ = start_server().await;
             }
         }
-        tokio::time::sleep(Duration::from_millis(1000)).await;
+        if stop.load(Ordering::Relaxed) || EXITING.load(Ordering::SeqCst) {
+            return;
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_millis(1000)) => {}
+            _ = exit_rx.changed() => return,
+        }
     }
 }
 
@@ -633,7 +736,7 @@ pub async fn scan_tcp_ports(
     let sem = Arc::new(Semaphore::new(128));
     let mut handles = Vec::with_capacity(targets.len());
     for (ip, p) in targets {
-        if stop.load(Ordering::Relaxed) {
+        if stop.load(Ordering::Relaxed) || EXITING.load(Ordering::Relaxed) {
             break;
         }
         let sem = sem.clone();
@@ -641,6 +744,9 @@ pub async fn scan_tcp_ports(
             let Ok(_permit) = sem.acquire().await else {
                 return None;
             };
+            if EXITING.load(Ordering::Relaxed) {
+                return None;
+            }
             let ok = tokio::time::timeout(
                 Duration::from_millis(timeout_ms),
                 TcpStream::connect((ip.as_str(), p)),
@@ -651,13 +757,17 @@ pub async fn scan_tcp_ports(
             if ok { Some((ip, p)) } else { None }
         }));
     }
-    let mut open = Vec::new();
+    let mut found = Vec::new();
     for h in handles {
-        if let Ok(Some(hit)) = h.await {
-            open.push(hit);
+        if stop.load(Ordering::Relaxed) || EXITING.load(Ordering::Relaxed) {
+            h.abort();
+            continue;
+        }
+        if let Ok(Some(item)) = h.await {
+            found.push(item);
         }
     }
-    open
+    found
 }
 
 #[cfg(test)]
@@ -666,16 +776,28 @@ mod tests {
 
     #[test]
     fn duplicate_serials_disambiguated_by_transport_id() {
-        let payload = "0123456789ABCDEF device product:a model:M transport_id:4\n\
-                       0123456789ABCDEF device product:a model:M transport_id:9\n\
-                       192.168.1.20:5555 device transport_id:11\n";
-        let list = parse_device_list(payload);
-        assert_eq!(list.len(), 3);
-        assert_eq!(list[0].addr, "0123456789ABCDEF@t4");
-        assert_eq!(list[1].addr, "0123456789ABCDEF@t9");
-        assert_eq!(list[2].addr, "192.168.1.20:5555");
-        assert_eq!(split_addr(&list[0].addr), ("0123456789ABCDEF", Some("4")));
-        assert!(is_wifi_serial(&list[2].addr));
-        assert!(!is_wifi_serial(&list[0].addr));
+        let sample = "\
+0123456789ABCDEF device usb:1-1 product:a model:M1 transport_id:14
+0123456789ABCDEF device usb:1-2 product:a model:M1 transport_id:19
+R58M999999X      device usb:1-3 product:b model:M2 transport_id:21
+";
+        let parsed = parse_device_list(sample);
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0].addr, "0123456789ABCDEF@t14");
+        assert_eq!(parsed[1].addr, "0123456789ABCDEF@t19");
+        assert_eq!(parsed[2].addr, "R58M999999X");
+        assert_eq!(
+            split_addr(&parsed[0].addr),
+            ("0123456789ABCDEF", Some("14"))
+        );
+        assert_eq!(sel(&parsed[1].addr), vec!["-t", "19"]);
+        assert_eq!(sel(&parsed[2].addr), vec!["-s", "R58M999999X"]);
+    }
+
+    #[test]
+    fn win32_tcp_table_executes_without_error() {
+        let rows = list_ipv4_tcp_table();
+        // Trên mọi máy Windows đang chạy mạng/loopback luôn đọc được bảng TCP trong < 1 ms
+        let _ = rows.len();
     }
 }

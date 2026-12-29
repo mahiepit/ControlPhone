@@ -1,6 +1,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -8,7 +8,7 @@ use parking_lot::Mutex;
 use regex::Regex;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use crate::adb;
 use crate::win32::find_asset;
@@ -18,6 +18,18 @@ pub const SERVER_REMOTE: &str = "/data/local/tmp/controlphone-server.jar";
 pub const CMDLINE_BUDGET: usize = 240;
 const CMDLINE_PREFIX: &str = "app_process / com.genymobile.scrcpy.Server ";
 
+pub fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+#[allow(dead_code)]
 pub mod msg {
     use std::sync::atomic::{AtomicI64, Ordering};
 
@@ -25,6 +37,7 @@ pub mod msg {
     pub const INJECT_TEXT: u8 = 1;
     pub const INJECT_TOUCH: u8 = 2;
     pub const INJECT_SCROLL: u8 = 3;
+    pub const BACK_OR_SCREEN_ON: u8 = 4;
     pub const EXPAND_NOTIFICATION_PANEL: u8 = 5;
     pub const EXPAND_SETTINGS_PANEL: u8 = 6;
     pub const COLLAPSE_PANELS: u8 = 7;
@@ -40,6 +53,10 @@ pub mod msg {
     pub const ACTION_UP: u8 = 1;
     pub const ACTION_MOVE: u8 = 2;
 
+    /// Giới hạn an toàn dưới ngưỡng 262.130 byte của ControlMessageReader trong scrcpy-server v5.0.
+    pub const MAX_CLIPBOARD_BYTES: usize = 250_000;
+    pub const MAX_TEXT_BYTES: usize = 300;
+
     static CLIP_SEQ: AtomicI64 = AtomicI64::new(1);
 
     pub fn keycode(action: u8, code: i32, repeat: i32, meta: i32) -> Vec<u8> {
@@ -53,7 +70,7 @@ pub mod msg {
     }
 
     pub fn text(s: &str) -> Vec<u8> {
-        let body = s.as_bytes();
+        let body = super::truncate_utf8(s, MAX_TEXT_BYTES).as_bytes();
         let mut b = Vec::with_capacity(5 + body.len());
         b.push(INJECT_TEXT);
         b.extend_from_slice(&(body.len() as u32).to_be_bytes());
@@ -61,7 +78,15 @@ pub mod msg {
         b
     }
 
-    pub fn touch(action: u8, pointer_id: i64, x: i32, y: i32, w: u16, h: u16, pressure: f32) -> Vec<u8> {
+    pub fn touch(
+        action: u8,
+        pointer_id: i64,
+        x: i32,
+        y: i32,
+        w: u16,
+        h: u16,
+        pressure: f32,
+    ) -> Vec<u8> {
         let mut b = vec![0u8; 32];
         b[0] = INJECT_TOUCH;
         b[1] = action;
@@ -102,17 +127,21 @@ pub mod msg {
         vec![t]
     }
 
+    pub fn back_or_screen_on(action: u8) -> Vec<u8> {
+        vec![BACK_OR_SCREEN_ON, action]
+    }
+
     pub fn get_clipboard(copy_key: u8) -> Vec<u8> {
         vec![GET_CLIPBOARD, copy_key]
     }
 
     pub fn start_app(name: &str) -> Vec<u8> {
-        let raw = name.as_bytes();
-        let take = raw.len().min(255);
-        let mut b = Vec::with_capacity(2 + take);
+        let safe = super::truncate_utf8(name, 255);
+        let raw = safe.as_bytes();
+        let mut b = Vec::with_capacity(2 + raw.len());
         b.push(START_APP);
-        b.push(take as u8);
-        b.extend_from_slice(&raw[..take]);
+        b.push(raw.len() as u8);
+        b.extend_from_slice(raw);
         b
     }
 
@@ -121,7 +150,7 @@ pub mod msg {
     }
 
     pub fn set_clipboard(s: &str, paste: bool) -> Vec<u8> {
-        let body = s.as_bytes();
+        let body = super::truncate_utf8(s, MAX_CLIPBOARD_BYTES).as_bytes();
         let seq = CLIP_SEQ.fetch_add(1, Ordering::Relaxed);
         let mut b = Vec::with_capacity(14 + body.len());
         b.push(SET_CLIPBOARD);
@@ -143,6 +172,7 @@ pub mod key {
     pub const ENTER: i32 = 66;
     pub const DEL: i32 = 67;
     pub const MENU: i32 = 82;
+    pub const ESCAPE: i32 = 111;
     pub const FORWARD_DEL: i32 = 112;
     pub const APP_SWITCH: i32 = 187;
     pub const SLEEP: i32 = 223;
@@ -198,6 +228,7 @@ fn server_local() -> PathBuf {
 
 static PUSHED: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
 static PUSH_GATES: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
+static ENC_GATES: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
 static HW_ENCODERS: OnceLock<Mutex<HashMap<String, Option<String>>>> = OnceLock::new();
 static DEFAULT_ENCODERS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
 static LIVE_SESSIONS: OnceLock<Mutex<Vec<Weak<ScrcpySession>>>> = OnceLock::new();
@@ -209,6 +240,12 @@ fn pushed_map() -> &'static Mutex<HashMap<String, bool>> {
 
 pub fn forget_pushed(addr: &str) {
     pushed_map().lock().remove(addr);
+    if let Some(m) = PUSH_GATES.get() {
+        m.lock().remove(addr);
+    }
+    if let Some(m) = ENC_GATES.get() {
+        m.lock().remove(addr);
+    }
 }
 
 async fn ensure_server_pushed(addr: &str) -> Result<(), String> {
@@ -236,9 +273,13 @@ async fn ensure_server_pushed(addr: &str) -> Result<(), String> {
     }
 
     let mut remote_size = -1i64;
+    // Chỉ xoá các tệp tạm controlphone-*.jar đã cũ (> 5 phút) nếu có, không bao giờ xoá jar của phiên anh em đang mở cùng lúc!
     if let Ok(o) = adb::shell(
         addr,
-        &format!("rm -f /data/local/tmp/controlphone-????????.jar; stat -c %s {SERVER_REMOTE} 2>/dev/null"),
+        &format!(
+            "find /data/local/tmp -maxdepth 1 -name 'controlphone-????????.jar' -mmin +5 -delete 2>/dev/null; \
+             stat -c %s {SERVER_REMOTE} 2>/dev/null"
+        ),
         8000,
     )
     .await
@@ -247,16 +288,18 @@ async fn ensure_server_pushed(addr: &str) -> Result<(), String> {
     }
 
     if remote_size != local_size {
+        let tmp_remote = format!("{SERVER_REMOTE}.tmp.{}", std::process::id());
         let mut args = adb::sel(addr);
         args.extend([
             "push".to_string(),
             local.to_string_lossy().into_owned(),
-            SERVER_REMOTE.to_string(),
+            tmp_remote.clone(),
         ]);
         let (code, out) = adb::run_adb(&args, 60_000, None).await;
         if code != 0 {
             return Err(format!("Không push được scrcpy-server: {out}"));
         }
+        let _ = adb::shell(addr, &format!("mv -f {tmp_remote} {SERVER_REMOTE}"), 8000).await?;
     }
     pushed_map().lock().insert(addr.to_string(), true);
     Ok(())
@@ -299,25 +342,40 @@ pub fn first_h264_encoder(listing: &str) -> Option<String> {
 }
 
 pub async fn hardware_encoder(addr: &str) -> Option<String> {
-    let key = adb::split_addr(addr).0.to_string();
+    let key = addr.to_string();
     let cache = HW_ENCODERS.get_or_init(|| Mutex::new(HashMap::new()));
     if let Some(v) = cache.lock().get(&key).cloned() {
         return v;
     }
+    let gate = {
+        let map = ENC_GATES.get_or_init(|| Mutex::new(HashMap::new()));
+        map.lock()
+            .entry(key.clone())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    };
+    let _guard = gate.lock().await;
+    if let Some(v) = cache.lock().get(&key).cloned() {
+        return v;
+    }
+
     ensure_server_pushed(addr).await.ok()?;
     let cmd = format!(
         "CLASSPATH={SERVER_REMOTE} app_process / com.genymobile.scrcpy.Server {SERVER_VERSION} list_encoders=true cleanup=false log_level=info 2>&1"
     );
     let o = adb::shell(addr, &cmd, 15_000).await.ok()?;
+    // Chỉ lưu cache khi câu lệnh list_encoders thực sự trả về danh sách bộ mã hoá H.264 (không cache lỗi khởi động tạm thời!)
     if let Some(first) = first_h264_encoder(&o) {
         DEFAULT_ENCODERS
             .get_or_init(|| Mutex::new(HashMap::new()))
             .lock()
             .insert(key.clone(), first);
+        let picked = pick_hardware_encoder(&o);
+        cache.lock().insert(key, picked.clone());
+        picked
+    } else {
+        None
     }
-    let picked = pick_hardware_encoder(&o);
-    cache.lock().insert(key, picked.clone());
-    picked
 }
 
 /// Rút gọn tham số server vừa giới hạn 240 byte (tránh tràn bộ đệm stack ~256 byte trên Samsung S20+ Exynos).
@@ -445,7 +503,10 @@ fn ensure_keepalive_task() {
     });
 }
 
+#[derive(Default)]
 pub struct ScrcpyCallbacks {
+    /// Kiểm tra nhanh không khoá ngay trong `video_loop` trước khi chép gói & đẩy sang blocking pool!
+    pub should_decode: Option<Box<dyn Fn(bool) -> bool + Send + Sync>>,
     pub on_packet: Option<Box<dyn Fn(bool, bool, &[u8]) + Send + Sync>>,
     pub on_size: Option<Box<dyn Fn(u32, u32) + Send + Sync>>,
     pub on_clipboard: Option<Box<dyn Fn(String) + Send + Sync>>,
@@ -455,8 +516,8 @@ pub struct ScrcpyCallbacks {
 pub struct ScrcpySession {
     pub addr: String,
     pub options: ScrcpyOptions,
-    pub width: AtomicU32,
-    pub height: AtomicU32,
+    /// Đóng gói nguyên tử `(width << 32) | height` để khi xoay ngang/dọc không bao giờ đọc lệch `(new_w, old_h)`!
+    size_wh: AtomicU64,
     running: AtomicBool,
     closed: AtomicBool,
     started: AtomicBool,
@@ -469,21 +530,26 @@ pub struct ScrcpySession {
     pub last_pts_us: AtomicI64,
     last_io: AtomicU64,
     last_reset_at: AtomicU64,
+    pub device_name: Mutex<String>,
     used_encoder: Mutex<Option<String>>,
     cmdline: Mutex<String>,
     log_tail: Mutex<VecDeque<String>>,
     send_tx: Mutex<Option<mpsc::UnboundedSender<Vec<u8>>>>,
-    callbacks: Mutex<ScrcpyCallbacks>,
-    close_notify: tokio::sync::Notify,
+    should_decode: Option<Arc<dyn Fn(bool) -> bool + Send + Sync>>,
+    on_packet: Option<Arc<dyn Fn(bool, bool, &[u8]) + Send + Sync>>,
+    on_size: Option<Arc<dyn Fn(u32, u32) + Send + Sync>>,
+    on_clipboard: Option<Arc<dyn Fn(String) + Send + Sync>>,
+    on_ended: Mutex<Option<Box<dyn Fn(String) + Send + Sync>>>,
+    close_tx: watch::Sender<bool>,
 }
 
 impl ScrcpySession {
     pub fn new(addr: String, options: ScrcpyOptions, callbacks: ScrcpyCallbacks) -> Arc<Self> {
+        let (close_tx, _) = watch::channel(false);
         Arc::new(Self {
             addr,
             options,
-            width: AtomicU32::new(0),
-            height: AtomicU32::new(0),
+            size_wh: AtomicU64::new(0),
             running: AtomicBool::new(false),
             closed: AtomicBool::new(false),
             started: AtomicBool::new(false),
@@ -496,13 +562,28 @@ impl ScrcpySession {
             last_pts_us: AtomicI64::new(0),
             last_io: AtomicU64::new(now_ms()),
             last_reset_at: AtomicU64::new(0),
+            device_name: Mutex::new(String::new()),
             used_encoder: Mutex::new(None),
             cmdline: Mutex::new(String::new()),
             log_tail: Mutex::new(VecDeque::with_capacity(32)),
             send_tx: Mutex::new(None),
-            callbacks: Mutex::new(callbacks),
-            close_notify: tokio::sync::Notify::new(),
+            should_decode: callbacks.should_decode.map(Arc::from),
+            on_packet: callbacks.on_packet.map(Arc::from),
+            on_size: callbacks.on_size.map(Arc::from),
+            on_clipboard: callbacks.on_clipboard.map(Arc::from),
+            on_ended: Mutex::new(callbacks.on_ended),
+            close_tx,
         })
+    }
+
+    pub fn dimensions(&self) -> (u32, u32) {
+        let packed = self.size_wh.load(Ordering::Relaxed);
+        ((packed >> 32) as u32, (packed & 0xffff_ffff) as u32)
+    }
+
+    pub fn set_dimensions(&self, w: u32, h: u32) {
+        let packed = ((w as u64) << 32) | (h as u64);
+        self.size_wh.store(packed, Ordering::Relaxed);
     }
 
     pub fn is_running(&self) -> bool {
@@ -527,7 +608,10 @@ impl ScrcpySession {
         format!("$ {cmd}\n{}", tail.join("\n"))
     }
 
-    pub async fn start(self: &Arc<Self>, on_launched: Option<Box<dyn FnOnce() + Send>>) -> Result<(), String> {
+    pub async fn start(
+        self: &Arc<Self>,
+        on_launched: Option<Box<dyn FnOnce() + Send>>,
+    ) -> Result<(), String> {
         ensure_keepalive_task();
         let res = self.start_core(on_launched).await;
         if let Err(e) = res {
@@ -540,7 +624,10 @@ impl ScrcpySession {
         Ok(())
     }
 
-    async fn start_core(self: &Arc<Self>, on_launched: Option<Box<dyn FnOnce() + Send>>) -> Result<(), String> {
+    async fn start_core(
+        self: &Arc<Self>,
+        on_launched: Option<Box<dyn FnOnce() + Send>>,
+    ) -> Result<(), String> {
         ensure_server_pushed(&self.addr).await?;
         if self.is_closed() {
             return Err("disposed".to_string());
@@ -556,7 +643,7 @@ impl ScrcpySession {
         let def_enc = DEFAULT_ENCODERS
             .get_or_init(|| Mutex::new(HashMap::new()))
             .lock()
-            .get(adb::split_addr(&self.addr).0)
+            .get(&self.addr)
             .cloned();
         let (args, used_enc) = build_args(&self.options, &scid, enc, def_enc.as_deref());
         *self.used_encoder.lock() = used_enc;
@@ -572,23 +659,29 @@ impl ScrcpySession {
         if let Some(cb) = on_launched {
             cb();
         }
+        if self.is_closed() {
+            return Err("disposed".to_string());
+        }
 
-        // Luồng đọc log server bất đồng bộ
+        // Luồng đọc log server bất đồng bộ (watch channel level-triggered: đóng ngay lập tức kể cả khi dispose gọi sớm!)
         {
             let me = self.clone();
+            let mut close_rx = self.close_tx.subscribe();
             tokio::spawn(async move {
-                let mut reader = BufReader::new(shell_sock).lines();
-                loop {
-                    tokio::select! {
-                        _ = me.close_notify.notified() => break,
-                        line = reader.next_line() => {
-                            match line {
-                                Ok(Some(l)) => {
-                                    let mut q = me.log_tail.lock();
-                                    q.push_back(l);
-                                    while q.len() > 30 { q.pop_front(); }
+                if !*close_rx.borrow() {
+                    let mut reader = BufReader::new(shell_sock).lines();
+                    loop {
+                        tokio::select! {
+                            _ = close_rx.changed() => break,
+                            line = reader.next_line() => {
+                                match line {
+                                    Ok(Some(l)) => {
+                                        let mut q = me.log_tail.lock();
+                                        q.push_back(l);
+                                        while q.len() > 30 { q.pop_front(); }
+                                    }
+                                    _ => break,
                                 }
-                                _ => break,
                             }
                         }
                     }
@@ -601,24 +694,48 @@ impl ScrcpySession {
         let sock_name = format!("localabstract:scrcpy_{scid}");
         let deadline = Instant::now() + Duration::from_secs(60);
         let mut first_sock: Option<TcpStream> = None;
+        let mut close_rx = self.close_tx.subscribe();
         for i in 0..100 {
-            if self.is_closed() || Instant::now() >= deadline {
+            if self.is_closed() || *close_rx.borrow() || Instant::now() >= deadline {
                 break;
             }
-            if let Ok(mut s) = adb::open_service(Some(&self.addr), &sock_name, 4000).await {
+            let open_res = tokio::select! {
+                _ = close_rx.changed() => break,
+                r = adb::open_service(Some(&self.addr), &sock_name, 4000) => r,
+            };
+            if let Ok(mut s) = open_res {
                 let mut one = [0u8; 1];
-                if let Ok(Ok(1)) =
-                    tokio::time::timeout(Duration::from_millis(3000), s.read(&mut one)).await
-                {
+                let rd_one = tokio::select! {
+                    _ = close_rx.changed() => break,
+                    r = tokio::time::timeout(Duration::from_millis(3000), s.read(&mut one)) => r,
+                };
+                if let Ok(Ok(1)) = rd_one {
                     first_sock = Some(s);
                     break;
                 }
             }
-            tokio::time::sleep(Duration::from_millis(if i < 20 { 100 } else { 250 })).await;
+            let wait_ms = if i < 20 { 100 } else { 250 };
+            tokio::select! {
+                _ = close_rx.changed() => break,
+                _ = tokio::time::sleep(Duration::from_millis(wait_ms)) => {}
+            }
         }
 
         let Some(first) = first_sock else {
-            let tail: Vec<String> = self.log_tail.lock().iter().rev().take(3).cloned().collect::<Vec<_>>().into_iter().rev().collect();
+            if self.is_disposed() {
+                return Err("disposed".to_string());
+            }
+            let tail: Vec<String> = self
+                .log_tail
+                .lock()
+                .iter()
+                .rev()
+                .take(3)
+                .cloned()
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
             let exited = self.server_exited.load(Ordering::Acquire);
             self.close("không kết nối được video");
             let prefix = if exited {
@@ -637,26 +754,33 @@ impl ScrcpySession {
             self.refresh_screen_size().await;
             (None, first)
         } else {
-            let ctl = adb::open_service(Some(&self.addr), &sock_name, 8000).await?;
+            let ctl = tokio::select! {
+                _ = close_rx.changed() => return Err("disposed".to_string()),
+                r = adb::open_service(Some(&self.addr), &sock_name, 8000) => r?,
+            };
             (Some(first), ctl)
         };
+
+        if self.is_closed() {
+            return Err("disposed".to_string());
+        }
 
         let (ctl_rd, ctl_wr) = control_sock.into_split();
         let (tx, rx) = mpsc::unbounded_channel::<Vec<u8>>();
         *self.send_tx.lock() = Some(tx);
 
-        // Đánh dấu Running
         self.running.store(true, Ordering::Release);
         self.started.store(true, Ordering::Release);
+        if self.is_closed() {
+            self.running.store(false, Ordering::Release);
+            self.started.store(false, Ordering::Release);
+            *self.send_tx.lock() = None;
+            return Err("scrcpy-server đã thoát trước khi mở kết nối".to_string());
+        }
         LIVE_SESSIONS
             .get_or_init(|| Mutex::new(Vec::new()))
             .lock()
             .push(Arc::downgrade(self));
-        if self.is_closed() {
-            self.running.store(false, Ordering::Release);
-            self.started.store(false, Ordering::Release);
-            return Err("scrcpy-server đã thoát trước khi mở kết nối".to_string());
-        }
 
         // Writer loop (gom lô lệnh chạm/phím)
         {
@@ -674,7 +798,7 @@ impl ScrcpySession {
             });
         }
 
-        // Video loop (0 cấp phát mỗi gói: dùng lại 1 bộ đệm cố định!)
+        // Video loop
         if let Some(vs) = video_sock {
             let me = self.clone();
             tokio::spawn(async move {
@@ -706,27 +830,37 @@ impl ScrcpySession {
                 .or_else(|| re_phy.captures(&o));
             if let Some(m) = cap {
                 if let (Ok(w), Ok(h)) = (m[1].parse::<u32>(), m[2].parse::<u32>()) {
-                    self.width.store(w, Ordering::Relaxed);
-                    self.height.store(h, Ordering::Relaxed);
+                    if w > 0 && h > 0 {
+                        self.set_dimensions(w, h);
+                    }
                 }
             }
         }
-        if self.width.load(Ordering::Relaxed) == 0 {
-            self.width.store(1080, Ordering::Relaxed);
-            self.height.store(2220, Ordering::Relaxed);
+        if self.dimensions().0 == 0 {
+            self.set_dimensions(1080, 2220);
         }
     }
 
     async fn video_loop(self: Arc<Self>, sock: TcpStream) {
         let mut s = BufReader::with_capacity(64 * 1024, sock);
         let mut head = [0u8; 68];
-        let ok = tokio::select! {
-            _ = self.close_notify.notified() => false,
-            r = s.read_exact(&mut head) => r.is_ok(),
+        let mut close_rx = self.close_tx.subscribe();
+        let ok = if *close_rx.borrow() {
+            false
+        } else {
+            tokio::select! {
+                _ = close_rx.changed() => false,
+                r = s.read_exact(&mut head) => r.is_ok(),
+            }
         };
         if !ok {
             self.close("video đóng");
             return;
+        }
+        let name_end = head[..64].iter().position(|&b| b == 0).unwrap_or(64);
+        let dev_name = String::from_utf8_lossy(&head[..name_end]).trim().to_string();
+        if !dev_name.is_empty() {
+            *self.device_name.lock() = dev_name;
         }
         let codec = u32::from_be_bytes([head[64], head[65], head[66], head[67]]);
         if codec == 0 || codec == 1 {
@@ -737,9 +871,9 @@ impl ScrcpySession {
         let mut h12 = [0u8; 12];
         let mut pkt_buf: Vec<u8> = Vec::with_capacity(64 * 1024);
 
-        while !self.is_closed() {
+        while !self.is_closed() && !*close_rx.borrow() {
             let rd = tokio::select! {
-                _ = self.close_notify.notified() => break,
+                _ = close_rx.changed() => break,
                 r = s.read_exact(&mut h12) => r,
             };
             if rd.is_err() {
@@ -749,10 +883,11 @@ impl ScrcpySession {
             if (hi & 0x8000_0000) != 0 {
                 let w = u32::from_be_bytes([h12[4], h12[5], h12[6], h12[7]]);
                 let h = u32::from_be_bytes([h12[8], h12[9], h12[10], h12[11]]);
-                self.width.store(w, Ordering::Relaxed);
-                self.height.store(h, Ordering::Relaxed);
-                if let Some(cb) = self.callbacks.lock().on_size.as_ref() {
-                    cb(w, h);
+                if w > 0 && h > 0 {
+                    self.set_dimensions(w, h);
+                    if let Some(cb) = &self.on_size {
+                        cb(w, h);
+                    }
                 }
                 continue;
             }
@@ -760,11 +895,14 @@ impl ScrcpySession {
             if size > 16 * 1024 * 1024 {
                 break;
             }
+            if size == 0 {
+                continue;
+            }
             if pkt_buf.len() < size {
                 pkt_buf.resize(size, 0);
             }
             let rd_body = tokio::select! {
-                _ = self.close_notify.notified() => break,
+                _ = close_rx.changed() => break,
                 r = s.read_exact(&mut pkt_buf[..size]) => r,
             };
             if rd_body.is_err() {
@@ -783,15 +921,26 @@ impl ScrcpySession {
             let is_cfg = (hi & 0x4000_0000) != 0;
             let is_key = (hi & 0x2000_0000) != 0;
 
-            // Giải mã trên blocking pool của tokio để 100 luồng video giải mã song song trên mọi nhân CPU!
-            let slice_needed = pkt_buf[..size].to_vec();
-            let me = self.clone();
-            let _ = tokio::task::spawn_blocking(move || {
-                if let Some(cb) = me.callbacks.lock().on_packet.as_ref() {
-                    cb(is_cfg, is_key, &slice_needed);
+            // Ô bị cuộn khuất / thu nhỏ / đang ẩn khi phóng to: bỏ qua ngay tại đây (0 cấp phát Vec, 0 spawn_blocking, 0 khoá Mutex!)
+            if let Some(pred) = &self.should_decode {
+                if !pred(is_cfg) {
+                    continue;
                 }
-            })
-            .await;
+            }
+
+            if let Some(cb) = &self.on_packet {
+                let cb = cb.clone();
+                let moved_buf = std::mem::take(&mut pkt_buf);
+                let res = tokio::task::spawn_blocking(move || {
+                    cb(is_cfg, is_key, &moved_buf[..size]);
+                    moved_buf
+                })
+                .await;
+                match res {
+                    Ok(returned) => pkt_buf = returned,
+                    Err(_) => break,
+                }
+            }
         }
         self.close("video đóng");
     }
@@ -799,15 +948,17 @@ impl ScrcpySession {
     async fn control_loop(self: Arc<Self>, sock: tokio::net::tcp::OwnedReadHalf) {
         let mut s = BufReader::new(sock);
         let mut h8 = [0u8; 8];
-        while !self.is_closed() {
+        let mut close_rx = self.close_tx.subscribe();
+        while !self.is_closed() && !*close_rx.borrow() {
             let mut ty = [0u8; 1];
             let ok = tokio::select! {
-                _ = self.close_notify.notified() => false,
+                _ = close_rx.changed() => false,
                 r = s.read_exact(&mut ty) => r.is_ok(),
             };
             if !ok {
                 break;
             }
+            self.last_io.store(now_ms(), Ordering::Relaxed);
             match ty[0] {
                 0 => {
                     if s.read_exact(&mut h8[..4]).await.is_err() {
@@ -822,7 +973,7 @@ impl ScrcpySession {
                         break;
                     }
                     let text = String::from_utf8_lossy(&buf).into_owned();
-                    if let Some(cb) = self.callbacks.lock().on_clipboard.as_ref() {
+                    if let Some(cb) = &self.on_clipboard {
                         cb(text);
                     }
                 }
@@ -844,6 +995,7 @@ impl ScrcpySession {
                 _ => break,
             }
         }
+        self.close("control đóng");
     }
 
     async fn writer_loop(
@@ -853,9 +1005,10 @@ impl ScrcpySession {
     ) {
         let mut batch: Vec<Vec<u8>> = Vec::with_capacity(64);
         let mut buf: Vec<u8> = Vec::with_capacity(4096);
-        loop {
+        let mut close_rx = self.close_tx.subscribe();
+        while !*close_rx.borrow() {
             let first = tokio::select! {
-                _ = self.close_notify.notified() => break,
+                _ = close_rx.changed() => break,
                 m = rx.recv() => match m {
                     Some(v) => v,
                     None => break,
@@ -914,9 +1067,11 @@ impl ScrcpySession {
     }
 
     pub fn touch(&self, action: u8, nx: f64, ny: f64, pointer_id: i64) -> bool {
-        let w = self.width.load(Ordering::Relaxed);
-        let h = self.height.load(Ordering::Relaxed);
-        if w == 0 || h == 0 {
+        if !nx.is_finite() || !ny.is_finite() {
+            return false;
+        }
+        let (w, h) = self.dimensions();
+        if w == 0 || h == 0 || w > 65535 || h > 65535 {
             return false;
         }
         let x = (nx.clamp(0.0, 1.0) * (w.saturating_sub(1) as f64)).round() as i32;
@@ -926,9 +1081,11 @@ impl ScrcpySession {
     }
 
     pub fn scroll(&self, nx: f64, ny: f64, h_scroll: f32, v_scroll: f32) -> bool {
-        let w = self.width.load(Ordering::Relaxed);
-        let h = self.height.load(Ordering::Relaxed);
-        if w == 0 || h == 0 {
+        if !nx.is_finite() || !ny.is_finite() || !h_scroll.is_finite() || !v_scroll.is_finite() {
+            return false;
+        }
+        let (w, h) = self.dimensions();
+        if w == 0 || h == 0 || w > 65535 || h > 65535 {
             return false;
         }
         let x = (nx.clamp(0.0, 1.0) * (w.saturating_sub(1) as f64)) as i32;
@@ -941,15 +1098,18 @@ impl ScrcpySession {
         self.send(msg::keycode(1, code, 0, meta));
     }
 
-    pub fn type_text(&self, s: &str, paste: bool) {
+    /// Trả về `true` nếu đã gửi bằng `SET_CLIPBOARD(paste=true)` (để phím Enter/Tab ngay sau đó biết chờ 90ms cho Android dán xong!).
+    pub fn type_text(&self, s: &str, paste: bool) -> bool {
         if s.is_empty() {
-            return;
+            return false;
         }
         let ascii = s.chars().all(|c| ('\x20'..='\x7e').contains(&c));
-        if ascii && !paste && s.len() <= 300 {
+        if ascii && !paste && s.len() <= msg::MAX_TEXT_BYTES {
             self.send(msg::text(s));
+            false
         } else {
             self.send(msg::set_clipboard(s, true));
+            true
         }
     }
 
@@ -959,9 +1119,9 @@ impl ScrcpySession {
         }
         self.running.store(false, Ordering::Release);
         *self.send_tx.lock() = None;
-        self.close_notify.notify_waiters();
+        let _ = self.close_tx.send(true);
         if fire_ended {
-            if let Some(cb) = self.callbacks.lock().on_ended.take() {
+            if let Some(cb) = self.on_ended.lock().take() {
                 cb(reason.to_string());
             }
         }
@@ -978,15 +1138,18 @@ impl ScrcpySession {
 }
 
 fn rand_u32() -> u32 {
-    static SEED: AtomicU64 = AtomicU64::new(0);
-    let mut x = SEED.fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed);
-    if x == 0 {
-        x = std::time::SystemTime::now()
+    static SEED: OnceLock<AtomicU64> = OnceLock::new();
+    let gen = SEED.get_or_init(|| {
+        let init = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos() as u64)
-            .unwrap_or(0x1234_5678_9abc_def0);
-        SEED.store(x, Ordering::Relaxed);
-    }
+            .unwrap_or(0x1234_5678_9abc_def0)
+            ^ ((std::process::id() as u64) << 32);
+        AtomicU64::new(init.max(1))
+    });
+    let mut x = gen
+        .fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed)
+        .wrapping_add(0x9E37_79B9_7F4A_7C15);
     x ^= x >> 12;
     x ^= x << 25;
     x ^= x >> 27;
@@ -1048,5 +1211,14 @@ mod tests {
         ];
         let kept: Vec<usize> = (0..list.len()).filter(|&i| !is_stale_move(&list, i)).collect();
         assert_eq!(kept, vec![0, 4, 5, 6, 7, 8, 9]);
+    }
+
+    #[test]
+    fn utf8_truncation_and_clipboard_cap_are_safe() {
+        let vi = "Xin chào Việt Nam ".repeat(20_000);
+        let pkt = msg::set_clipboard(&vi, true);
+        assert!(pkt.len() <= 14 + msg::MAX_CLIPBOARD_BYTES);
+        let app = msg::start_app(&"Ứng dụng ".repeat(40));
+        assert!(app.len() <= 257);
     }
 }

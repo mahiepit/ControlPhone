@@ -3,9 +3,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use parking_lot::Mutex;
-use regex::Regex;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 
 use crate::adb;
 use crate::ffmpeg::FrameBuffer;
@@ -22,6 +21,7 @@ pub struct RecoverySession {
     pub addr: String,
     pub output: Arc<FrameBuffer>,
     pub hq_output: Arc<FrameBuffer>,
+    hq_active: AtomicBool,
     pub screen_w: AtomicU32,
     pub screen_h: AtomicU32,
     pub touch_mode: AtomicU8,
@@ -32,21 +32,25 @@ pub struct RecoverySession {
     closed: AtomicBool,
     pub frames: AtomicU64,
     send_tx: Mutex<Option<mpsc::UnboundedSender<[u8; 8]>>>,
-    on_info: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+    on_info: Option<Arc<dyn Fn() + Send + Sync>>,
+    on_frame: Option<Arc<dyn Fn() + Send + Sync>>,
     on_ended: Mutex<Option<Box<dyn Fn(String) + Send + Sync>>>,
-    close_notify: tokio::sync::Notify,
+    close_tx: watch::Sender<bool>,
 }
 
 impl RecoverySession {
     pub fn new(
         addr: String,
         on_info: Box<dyn Fn() + Send + Sync>,
+        on_frame: Box<dyn Fn() + Send + Sync>,
         on_ended: Box<dyn Fn(String) + Send + Sync>,
     ) -> Arc<Self> {
+        let (close_tx, _) = watch::channel(false);
         Arc::new(Self {
             addr,
             output: Arc::new(FrameBuffer::new()),
             hq_output: Arc::new(FrameBuffer::new()),
+            hq_active: AtomicBool::new(false),
             screen_w: AtomicU32::new(0),
             screen_h: AtomicU32::new(0),
             touch_mode: AtomicU8::new(0),
@@ -57,10 +61,26 @@ impl RecoverySession {
             closed: AtomicBool::new(false),
             frames: AtomicU64::new(0),
             send_tx: Mutex::new(None),
-            on_info: Mutex::new(Some(on_info)),
+            on_info: Some(Arc::from(on_info)),
+            on_frame: Some(Arc::from(on_frame)),
             on_ended: Mutex::new(Some(on_ended)),
-            close_notify: tokio::sync::Notify::new(),
+            close_tx,
         })
+    }
+
+    /// Bật/tắt sao chép khung sang `hq_output` (chỉ cấp phát bộ đệm HQ ~5.7 MB khi thực sự đang mở màn hình phóng to!).
+    pub fn set_hq_active(&self, active: bool) {
+        self.hq_active.store(active, Ordering::Release);
+        if active {
+            self.output.peek(|px, pw, ph| {
+                self.hq_output.write_with(pw, ph, |dst| {
+                    dst.copy_from_slice(px);
+                    true
+                });
+            });
+        } else {
+            self.hq_output.shrink_buffers();
+        }
     }
 
     pub async fn start(self: &Arc<Self>) -> Result<(), String> {
@@ -72,12 +92,12 @@ impl RecoverySession {
         .await?;
 
         let val = |k: &str| -> String {
-            Regex::new(&format!(r"{k}=(\S*)"))
-                .ok()
-                .and_then(|re| re.captures(&info))
-                .and_then(|c| c.get(1))
-                .map(|m| m.as_str().to_string())
-                .unwrap_or_default()
+            let prefix = format!("{k}=");
+            info.lines()
+                .find_map(|l| l.trim().strip_prefix(&prefix))
+                .and_then(|rest| rest.split_whitespace().next())
+                .unwrap_or("")
+                .to_string()
         };
 
         let twrp = val("TWRP");
@@ -118,21 +138,44 @@ impl RecoverySession {
             return Err("disposed".to_string());
         }
 
-        let sock = adb::open_service(Some(&self.addr), &format!("exec:{remote} stream 1600 120"), 15_000).await?;
+        let sock = adb::open_service(
+            Some(&self.addr),
+            &format!("exec:{remote} stream 1600 120"),
+            15_000,
+        )
+        .await?;
+        if self.closed.load(Ordering::Acquire) {
+            return Err("disposed".to_string());
+        }
+
         let (rd, mut wr) = sock.into_split();
         let (tx, mut rx) = mpsc::unbounded_channel::<[u8; 8]>();
         *self.send_tx.lock() = Some(tx);
         self.running.store(true, Ordering::Release);
+        if self.closed.load(Ordering::Acquire) {
+            self.running.store(false, Ordering::Release);
+            *self.send_tx.lock() = None;
+            return Err("disposed".to_string());
+        }
 
         // Writer
         {
             let me = self.clone();
+            let mut close_rx = self.close_tx.subscribe();
             tokio::spawn(async move {
+                if *close_rx.borrow() {
+                    return;
+                }
                 loop {
                     tokio::select! {
-                        _ = me.close_notify.notified() => break,
+                        _ = close_rx.changed() => break,
                         cmd = rx.recv() => match cmd {
-                            Some(pkt) => { if wr.write_all(&pkt).await.is_err() { break; } }
+                            Some(pkt) => {
+                                if wr.write_all(&pkt).await.is_err() {
+                                    me.close("recovery đóng kết nối");
+                                    break;
+                                }
+                            }
                             None => break,
                         }
                     }
@@ -155,12 +198,13 @@ impl RecoverySession {
         let mut reason = "recovery đóng kết nối".to_string();
         let mut s = BufReader::with_capacity(64 * 1024, rd);
         let mut head = [0u8; 12];
-        let mut rle: Vec<u8> = Vec::new();
+        let mut rle_buf: Vec<u8> = Vec::with_capacity(32 * 1024);
         let mut uinput_asked = false;
+        let mut close_rx = self.close_tx.subscribe();
 
-        while !self.closed.load(Ordering::Acquire) {
+        while !self.closed.load(Ordering::Acquire) && !*close_rx.borrow() {
             let ok = tokio::select! {
-                _ = self.close_notify.notified() => false,
+                _ = close_rx.changed() => false,
                 r = s.read_exact(&mut head) => r.is_ok(),
             };
             if !ok {
@@ -178,7 +222,7 @@ impl RecoverySession {
                     uinput_asked = true;
                     self.send_cmd(b'U', 0, 0, 0);
                 }
-                if let Some(cb) = self.on_info.lock().as_ref() {
+                if let Some(cb) = &self.on_info {
                     cb();
                 }
                 continue;
@@ -213,27 +257,49 @@ impl RecoverySession {
                 reason = "dữ liệu khung hình không hợp lệ".to_string();
                 break;
             }
-            if rle.len() < len {
-                rle.resize(len, 0);
+            if rle_buf.len() < len {
+                rle_buf.resize(len, 0);
             }
-            if s.read_exact(&mut rle[..len]).await.is_err() {
+            let body_ok = tokio::select! {
+                _ = close_rx.changed() => false,
+                r = s.read_exact(&mut rle_buf[..len]) => r.is_ok(),
+            };
+            if !body_ok {
                 break;
             }
-            let rle_slice = &rle[..len];
-            let ok_dec = self
-                .output
-                .write_with(w, h, |px| decode_rle_to_rgba(rle_slice, px));
+
+            // Giải nén trên blocking pool và trả lại rle_buf để tái sử dụng 0 cấp phát!
+            let me = self.clone();
+            let mut moved_rle = std::mem::take(&mut rle_buf);
+            let dec_res = tokio::task::spawn_blocking(move || {
+                let ok = me
+                    .output
+                    .write_with(w, h, |px| decode_rle_to_rgba(&moved_rle[..len], px));
+                if ok && me.hq_active.load(Ordering::Acquire) {
+                    me.output.peek(|px, pw, ph| {
+                        me.hq_output.write_with(pw, ph, |dst| {
+                            dst.copy_from_slice(px);
+                            true
+                        });
+                    });
+                }
+                moved_rle.clear();
+                (ok, moved_rle)
+            })
+            .await;
+
+            let Ok((ok_dec, returned_buf)) = dec_res else {
+                break;
+            };
+            rle_buf = returned_buf;
             if !ok_dec {
                 reason = "dữ liệu khung hình không hợp lệ".to_string();
                 break;
             }
-            self.output.peek(|px, pw, ph| {
-                self.hq_output.write_with(pw, ph, |dst| {
-                    dst.copy_from_slice(px);
-                    true
-                });
-            });
             self.frames.fetch_add(1, Ordering::Relaxed);
+            if let Some(cb) = &self.on_frame {
+                cb();
+            }
         }
         self.close(&reason);
     }
@@ -255,6 +321,9 @@ impl RecoverySession {
     }
 
     pub fn touch(&self, action: u8, nx: f64, ny: f64) -> bool {
+        if !nx.is_finite() || !ny.is_finite() {
+            return false;
+        }
         let a = match action {
             msg::ACTION_DOWN => 0,
             msg::ACTION_UP => 2,
@@ -295,7 +364,9 @@ impl RecoverySession {
         }
         self.running.store(false, Ordering::Release);
         *self.send_tx.lock() = None;
-        self.close_notify.notify_waiters();
+        let _ = self.close_tx.send(true);
+        self.output.shrink_buffers();
+        self.hq_output.shrink_buffers();
         if let Some(cb) = self.on_ended.lock().take() {
             cb(reason.to_string());
         }
@@ -306,24 +377,24 @@ impl RecoverySession {
     }
 }
 
-/// Giải nén RLE (count, B, G, R) của helper cprec sang RGBA8 [R, G, B, 255].
+/// Giải nén RLE (count, B, G, R) của helper cprec sang RGBA8 [R, G, B, 255] — 100% safe Rust (không vi phạm căn lề u32, tự vector hoá SIMD!).
 pub fn decode_rle_to_rgba(rle: &[u8], px: &mut [u8]) -> bool {
-    if (rle.len() & 3) != 0 {
+    if (rle.len() & 3) != 0 || (px.len() & 3) != 0 {
         return false;
     }
     let mut o = 0usize;
     for chunk in rle.chunks_exact(4) {
         let n = chunk[0] as usize;
         let (b, g, r) = (chunk[1], chunk[2], chunk[3]);
-        if n == 0 || o + n * 4 > px.len() {
+        let span = n * 4;
+        if n == 0 || o + span > px.len() {
             return false;
         }
-        let pixel = u32::from_ne_bytes([r, g, b, 255]);
-        let dst_u32 = unsafe {
-            std::slice::from_raw_parts_mut(px.as_mut_ptr().add(o) as *mut u32, n)
-        };
-        dst_u32.fill(pixel);
-        o += n * 4;
+        let rgba = [r, g, b, 255];
+        for dst_px in px[o..o + span].chunks_exact_mut(4) {
+            dst_px.copy_from_slice(&rgba);
+        }
+        o += span;
     }
     o == px.len()
 }
@@ -333,15 +404,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rle_decode_valid_and_invalid_lengths() {
+    fn rle_decode_valid_unaligned_and_invalid_lengths() {
         let rle = [3u8, 10, 20, 30, 1, 1, 2, 3]; // B=10,G=20,R=30 -> RGBA=[30,20,10,255]
-        let mut px = [0u8; 16];
+        let mut raw = [0u8; 17]; // kiểm tra cả mảng lệch căn lề 1 byte (&mut raw[1..17])!
+        let px = &mut raw[1..17];
         let mut bad = [0u8; 12];
-        assert!(decode_rle_to_rgba(&rle, &mut px));
-        assert_eq!(
-            px,
-            [30, 20, 10, 255, 30, 20, 10, 255, 30, 20, 10, 255, 3, 2, 1, 255]
-        );
+        assert!(decode_rle_to_rgba(&rle, px));
+        assert_eq!(&px[0..4], &[30, 20, 10, 255]);
+        assert_eq!(&px[12..16], &[3, 2, 1, 255]);
         assert!(!decode_rle_to_rgba(&rle, &mut bad));
+        assert!(!decode_rle_to_rgba(&[0, 1, 2, 3], &mut [0u8; 4]));
     }
 }

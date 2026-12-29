@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use regex::Regex;
 
 use crate::win32::{detect_ui_lang, find_asset};
@@ -25,6 +25,7 @@ struct I18nState {
     lang: String,
     dict: HashMap<String, String>,
     patterns: Vec<PatternEntry>,
+    dyn_cache: Mutex<HashMap<String, Option<String>>>,
 }
 
 static STATE: OnceLock<RwLock<I18nState>> = OnceLock::new();
@@ -35,6 +36,7 @@ fn state() -> &'static RwLock<I18nState> {
             lang: "vi".to_string(),
             dict: HashMap::new(),
             patterns: Vec::new(),
+            dyn_cache: Mutex::new(HashMap::new()),
         })
     })
 }
@@ -62,6 +64,7 @@ pub fn init(preferred: Option<&str>) {
         g.lang = "vi".to_string();
         g.dict.clear();
         g.patterns.clear();
+        g.dyn_cache.lock().clear();
         return;
     }
 
@@ -79,7 +82,7 @@ pub fn init(preferred: Option<&str>) {
                     let json = trailing.replace(raw, "}");
                     if let Ok(parsed) = serde_json::from_str::<HashMap<String, String>>(&json) {
                         let placeholder_re = Regex::new(r"\{\d+\}").unwrap();
-                        let esc_ph_re = Regex::new(r"\\\{(\d+)\}").unwrap();
+                        let esc_ph_re = Regex::new(r"\\\{(\d+)\\\}").unwrap();
                         let mut pat_src: Vec<(&String, &String)> = parsed
                             .iter()
                             .filter(|(k, v)| !v.is_empty() && placeholder_re.is_match(k))
@@ -118,9 +121,13 @@ pub fn init(preferred: Option<&str>) {
     g.lang = chosen;
     g.dict = dict;
     g.patterns = patterns;
+    g.dyn_cache.lock().clear();
 }
 
-fn dynamic_match(st: &I18nState, text: &str) -> Option<String> {
+fn dynamic_match_uncached(st: &I18nState, text: &str, depth: u8) -> Option<String> {
+    if depth >= 3 || text.is_empty() || text.len() > 360 || !vi_regex().is_match(text) {
+        return None;
+    }
     static OUT_PH: OnceLock<Regex> = OnceLock::new();
     let out_ph = OUT_PH.get_or_init(|| Regex::new(r"\{(\d+)\}").unwrap());
 
@@ -142,8 +149,10 @@ fn dynamic_match(st: &I18nState, text: &str) -> Option<String> {
                                 return hit.clone();
                             }
                         }
-                        if let Some(dyn_hit) = dynamic_match(st, vt) {
-                            return dyn_hit;
+                        if vt != text {
+                            if let Some(dyn_hit) = dynamic_match_uncached(st, vt, depth + 1) {
+                                return dyn_hit;
+                            }
                         }
                     }
                     v.to_string()
@@ -157,6 +166,64 @@ fn dynamic_match(st: &I18nState, text: &str) -> Option<String> {
     None
 }
 
+fn dynamic_match_cached(st: &I18nState, text: &str) -> Option<String> {
+    if text.is_empty() || text.len() > 360 || !vi_regex().is_match(text) {
+        return None;
+    }
+    {
+        let cache = st.dyn_cache.lock();
+        if let Some(res) = cache.get(text) {
+            return res.clone();
+        }
+    }
+    let computed = dynamic_match_uncached(st, text, 0);
+    {
+        let mut cache = st.dyn_cache.lock();
+        if cache.len() >= 2048 {
+            cache.clear();
+        }
+        cache.insert(text.to_string(), computed.clone());
+    }
+    computed
+}
+
+/// Thay `{0}`, `{1}`... trực tiếp không dùng Regex (cực nhanh trong vòng vẽ 60fps!).
+fn substitute_args(template: &str, args: &[&dyn std::fmt::Display]) -> String {
+    if args.is_empty() || !template.contains('{') {
+        return template.to_string();
+    }
+    let mut out = String::with_capacity(template.len() + 16);
+    let bytes = template.as_bytes();
+    let mut i = 0usize;
+    let mut last = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'{' {
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > i + 1 && j < bytes.len() && bytes[j] == b'}' {
+                if let Ok(idx) = template[i + 1..j].parse::<usize>() {
+                    if idx < args.len() {
+                        out.push_str(&template[last..i]);
+                        use std::fmt::Write;
+                        let _ = write!(&mut out, "{}", args[idx]);
+                        i = j + 1;
+                        last = i;
+                        continue;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    if last == 0 {
+        return template.to_string();
+    }
+    out.push_str(&template[last..]);
+    out
+}
+
 /// Dịch câu tĩnh hoặc câu đã chèn sẵn chuỗi.
 pub fn t(text: &str) -> String {
     t_args(text, &[])
@@ -168,44 +235,37 @@ pub fn t_args(text: &str, args: &[&dyn std::fmt::Display]) -> String {
         return String::new();
     }
     let st = state().read();
-    let mut out = text.to_string();
-    if st.lang != "vi" {
-        if let Some(hit) = st.dict.get(text) {
-            if !hit.is_empty() {
-                out = hit.clone();
-            }
-        } else {
-            let core = text.trim();
-            if core != text {
-                if let Some(hit2) = st.dict.get(core) {
-                    if !hit2.is_empty() {
-                        out = text.replacen(core, hit2, 1);
-                    }
+    if st.lang == "vi" {
+        drop(st);
+        return substitute_args(text, args);
+    }
+
+    let mut translated: Option<String> = None;
+    if let Some(hit) = st.dict.get(text) {
+        if !hit.is_empty() {
+            translated = Some(hit.clone());
+        }
+    }
+    if translated.is_none() {
+        let core = text.trim();
+        if core != text {
+            if let Some(hit2) = st.dict.get(core) {
+                if !hit2.is_empty() {
+                    translated = Some(text.replacen(core, hit2, 1));
                 }
             } else if args.is_empty() {
-                if let Some(d) = dynamic_match(&st, text) {
-                    out = d;
+                if let Some(d) = dynamic_match_cached(&st, core) {
+                    translated = Some(text.replacen(core, &d, 1));
                 }
             }
+        } else if args.is_empty() {
+            translated = dynamic_match_cached(&st, text);
         }
     }
     drop(st);
 
-    if args.is_empty() {
-        return out;
-    }
-    static ARG_RE: OnceLock<Regex> = OnceLock::new();
-    let arg_re = ARG_RE.get_or_init(|| Regex::new(r"\{(\d+)\}").unwrap());
-    arg_re
-        .replace_all(&out, |c: &regex::Captures| {
-            if let Ok(i) = c[1].parse::<usize>() {
-                if i < args.len() {
-                    return args[i].to_string();
-                }
-            }
-            c[0].to_string()
-        })
-        .into_owned()
+    let base = translated.as_deref().unwrap_or(text);
+    substitute_args(base, args)
 }
 
 #[macro_export]
@@ -228,10 +288,19 @@ mod tests {
             init(Some(code));
             assert_eq!(current_lang(), code);
             let s1 = crate::tr!("Đang xem ở màn hình lớn");
-            assert_ne!(s1, "Đang xem ở màn hình lớn", "failed static translation for {code}");
+            assert_ne!(
+                s1, "Đang xem ở màn hình lớn",
+                "failed static translation for {code}"
+            );
             let s2 = crate::tr!("Đã chọn {0} máy", 3);
             assert!(s2.contains('3'), "missing parameter for {code}: {s2}");
-            assert_ne!(s2, "Đã chọn 3 máy", "failed parameterized translation for {code}");
+            assert_ne!(
+                s2, "Đã chọn 3 máy",
+                "failed parameterized translation for {code}"
+            );
+            // Kiểm tra chuỗi động có sẵn biến + khoảng trắng 2 đầu
+            let s3 = crate::tr!("  Đã chọn 7 máy  ");
+            assert!(s3.contains('7') && !s3.contains("máy"), "padded dynamic {code}: {s3}");
         }
         init(Some("vi"));
         assert_eq!(crate::tr!("Đã chọn {0} máy", 5), "Đã chọn 5 máy");
