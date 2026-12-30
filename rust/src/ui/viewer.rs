@@ -10,7 +10,7 @@ use egui::{
     TextureOptions, Ui, Vec2,
 };
 
-use crate::adb;
+use crate::actions;
 use crate::helpers;
 use crate::manager::{DeviceManager, PhoneDevice};
 use crate::scrcpy::msg;
@@ -462,14 +462,7 @@ pub fn act_targets(targets: &[Arc<PhoneDevice>], act: &str) {
 }
 
 async fn capture_png(d: &PhoneDevice) -> Result<Vec<u8>, String> {
-    let addr = d
-        .active_addr()
-        .ok_or_else(|| tr!("Máy đang mất kết nối"))?;
-    let png = adb::exec_out(&addr, "screencap -p", 30_000).await?;
-    if png.len() < 100 || png[1] != 0x50 {
-        return Err(tr!("ảnh không hợp lệ"));
-    }
-    Ok(png)
+    actions::capture_device_png(d, None).await
 }
 
 pub fn spawn_shot_to_clipboard(

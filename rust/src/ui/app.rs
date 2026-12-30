@@ -202,7 +202,7 @@ impl ControlPhoneApp {
             .map(|v| format!(" · FFmpeg {v}"))
             .unwrap_or_default();
         let side_foot = format!(
-            "ControlPhone v3.0.2 (Rust · Direct3D 12)\nADB: {}\nscrcpy-server 5.0{ff_ver}",
+            "ControlPhone v3.0.3 (Rust · Direct3D 12)\nADB: {}\nscrcpy-server 5.0{ff_ver}",
             adb::adb_path().display()
         );
 
@@ -4600,7 +4600,7 @@ impl ControlPhoneApp {
                         }
                         if styled_btn(ui, &self.palette, Some("copy"), &tr!("Sao chép báo cáo"), BtnKind::Default).clicked() {
                             let mut rep = vec![
-                                format!("ControlPhone v3.0.2 (Rust) diag — adb={adb_c} device={dev_c} tiles={tiles} dupSerials={dups}"),
+                                format!("ControlPhone v3.0.3 (Rust) diag — adb={adb_c} device={dev_c} tiles={tiles} dupSerials={dups}"),
                                 adb::adb_path().to_string_lossy().into_owned(),
                                 ver,
                             ];

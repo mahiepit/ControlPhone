@@ -434,9 +434,8 @@ impl Actions {
                 (true, "đang khởi động vào recovery".to_string())
             }
             "screenshot" => {
-                let png = match adb::exec_out(addr, "screencap -p", 30_000).await {
-                    Ok(b) if b.len() >= 100 && b[1] == 0x50 => b,
-                    Ok(_) => return (false, "ảnh không hợp lệ".to_string()),
+                let png = match capture_device_png(d, Some(addr)).await {
+                    Ok(b) => b,
                     Err(e) => return (false, e),
                 };
                 let dir = PathBuf::from(&store().state.read().settings.screenshot_dir);
@@ -907,4 +906,318 @@ pub async fn list_apps(addr: &str) -> Result<Vec<String>, String> {
         .collect();
     apps.sort();
     Ok(apps)
+}
+
+// ==================== CHỤP MÀN HÌNH CHUẨN KHUNG HIỂN THỊ (SỬA LỖI VIỀN ĐEN `wm size`) ====================
+
+/// Đọc nhanh kích thước `(width, height)` từ IHDR đầu tệp PNG mà không cần giải mã ảnh.
+pub fn png_dimensions(png: &[u8]) -> Option<(u32, u32)> {
+    const SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+    if png.len() < 24 || &png[0..8] != SIG || &png[12..16] != b"IHDR" {
+        return None;
+    }
+    let w = u32::from_be_bytes([png[16], png[17], png[18], png[19]]);
+    let h = u32::from_be_bytes([png[20], png[21], png[22], png[23]]);
+    if w > 0 && h > 0 {
+        Some((w, h))
+    } else {
+        None
+    }
+}
+
+/// Tách độ phân giải `Override size: WxH` (hoặc `cur=WxH` dự phòng) từ đầu ra `wm size`.
+pub fn parse_wm_override_size(wm_out: &str) -> Option<(u32, u32)> {
+    static RE_OVR: OnceLock<Regex> = OnceLock::new();
+    static RE_CUR: OnceLock<Regex> = OnceLock::new();
+    let re_ovr =
+        RE_OVR.get_or_init(|| Regex::new(r"(?i)Override\s+size:\s*(\d+)\s*x\s*(\d+)").unwrap());
+    if let Some(cap) = re_ovr.captures(wm_out) {
+        let w = cap[1].parse::<u32>().ok()?;
+        let h = cap[2].parse::<u32>().ok()?;
+        if w > 0 && h > 0 {
+            return Some((w, h));
+        }
+    }
+    let re_cur = RE_CUR.get_or_init(|| Regex::new(r"(?i)\bcur=(\d+)\s*x\s*(\d+)").unwrap());
+    if let Some(cap) = re_cur.captures(wm_out) {
+        let w = cap[1].parse::<u32>().ok()?;
+        let h = cap[2].parse::<u32>().ok()?;
+        if w > 0 && h > 0 {
+            return Some((w, h));
+        }
+    }
+    None
+}
+
+fn is_rect_outside_all_black(
+    img: &image::RgbaImage,
+    ox: u32,
+    oy: u32,
+    cw: u32,
+    ch: u32,
+) -> bool {
+    let w = img.width() as usize;
+    let h = img.height() as usize;
+    let x0 = ox as usize;
+    let y0 = oy as usize;
+    let x1 = (ox + cw) as usize;
+    let y1 = (oy + ch) as usize;
+    if x1 > w || y1 > h {
+        return false;
+    }
+    let raw = img.as_raw();
+    let row_stride = w * 4;
+
+    let row_range_all_black = |y: usize, col_start: usize, col_end: usize| -> bool {
+        if col_start >= col_end {
+            return true;
+        }
+        let slice = &raw[y * row_stride + col_start * 4..y * row_stride + col_end * 4];
+        for px in slice.chunks_exact(4) {
+            if (px[0] | px[1] | px[2]) != 0 {
+                return false;
+            }
+        }
+        true
+    };
+
+    for y in 0..y0 {
+        if !row_range_all_black(y, 0, w) {
+            return false;
+        }
+    }
+    for y in y1..h {
+        if !row_range_all_black(y, 0, w) {
+            return false;
+        }
+    }
+    for y in y0..y1 {
+        if !row_range_all_black(y, 0, x0) || !row_range_all_black(y, x1, w) {
+            return false;
+        }
+    }
+    true
+}
+
+fn encode_rgba_png(rgba: &[u8], w: u32, h: u32) -> Result<Vec<u8>, String> {
+    use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+    use image::ImageEncoder;
+    let mut out = Vec::with_capacity((w as usize * h as usize) / 2);
+    let enc = PngEncoder::new_with_quality(&mut out, CompressionType::Fast, FilterType::Adaptive);
+    enc.write_image(rgba, w, h, image::ExtendedColorType::Rgba8)
+        .map_err(|e| format!("Lỗi mã hoá PNG: {e}"))?;
+    Ok(out)
+}
+
+/// Trên Android 12/13+ (AOSP / LineageOS), khi hạ độ phân giải hiển thị bằng `wm size` (vd `Physical 1440x2960` → `Override 1080x2220`),
+/// `screencap -p` vẫn xuất khung vật lý `1440x2960` nhưng chỉ vẽ màn hình thật ở vùng `1080x2220`, để lại dải đen chữ L lớn ở bên phải & đáy.
+/// Hàm này đối chiếu `Override size` (tự xoay dọc/ngang theo chiều ảnh) và kiểm tra 100% điểm ảnh vùng lề ngoài đều bằng `#000000`
+/// trước khi cắt gọn về đúng độ phân giải hiển thị thật (không bao giờ cắt nhầm trên các ROM tự phóng đầy khung vật lý!).
+pub fn normalize_screencap_png(png: Vec<u8>, wm_out: &str) -> Vec<u8> {
+    let Some((img_w, img_h)) = png_dimensions(&png) else {
+        return png;
+    };
+    let Some((ow, oh)) = parse_wm_override_size(wm_out) else {
+        return png;
+    };
+    let (tw, th) = if (img_w > img_h) == (ow > oh) {
+        (ow, oh)
+    } else {
+        (oh, ow)
+    };
+    if tw == 0 || th == 0 || (tw >= img_w && th >= img_h) {
+        return png;
+    }
+    let cw = tw.min(img_w);
+    let ch = th.min(img_h);
+
+    let Ok(dyn_img) = image::load_from_memory_with_format(&png, image::ImageFormat::Png) else {
+        return png;
+    };
+    let rgba = dyn_img.to_rgba8();
+    if rgba.width() != img_w || rgba.height() != img_h {
+        return png;
+    }
+
+    let candidates = [
+        (0, 0),
+        ((img_w - cw) / 2, (img_h - ch) / 2),
+        (img_w - cw, 0),
+        (0, img_h - ch),
+        (img_w - cw, img_h - ch),
+    ];
+    let mut chosen: Option<(u32, u32)> = None;
+    for (idx, &(ox, oy)) in candidates.iter().enumerate() {
+        if candidates[..idx].contains(&(ox, oy)) {
+            continue;
+        }
+        if is_rect_outside_all_black(&rgba, ox, oy, cw, ch) {
+            chosen = Some((ox, oy));
+            break;
+        }
+    }
+
+    let Some((ox, oy)) = chosen else {
+        return png;
+    };
+
+    let cropped = image::imageops::crop_imm(&rgba, ox, oy, cw, ch).to_image();
+    encode_rgba_png(cropped.as_raw(), cw, ch).unwrap_or(png)
+}
+
+/// Chụp ảnh màn hình chuẩn độ phân giải hiển thị thật cho cả Android (tự cắt viền đen `wm size`) lẫn Recovery (TWRP).
+pub async fn capture_device_png(
+    d: &PhoneDevice,
+    addr_override: Option<&str>,
+) -> Result<Vec<u8>, String> {
+    let rec_opt = d.inner.read().recovery.clone();
+    if let Some(rec) = rec_opt {
+        let mut snap: Option<(Vec<u8>, u32, u32)> = None;
+        rec.output.peek(|px, pw, ph| {
+            if pw > 0 && ph > 0 && px.len() >= (pw as usize) * (ph as usize) * 4 {
+                snap = Some((px.to_vec(), pw, ph));
+            }
+        });
+        if let Some((raw, pw, ph)) = snap {
+            return tokio::task::spawn_blocking(move || encode_rgba_png(&raw, pw, ph))
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+    }
+
+    let addr = match addr_override {
+        Some(a) if !a.is_empty() => a.to_string(),
+        _ => d
+            .active_addr()
+            .ok_or_else(|| crate::tr!("Máy đang mất kết nối"))?,
+    };
+
+    let wm_cmd = "wm size 2>/dev/null || dumpsys window displays 2>/dev/null | grep -m1 'cur='";
+    let (png_res, wm_res) = tokio::join!(
+        adb::exec_out(&addr, "screencap -p", 30_000),
+        adb::shell(&addr, wm_cmd, 12_000)
+    );
+
+    let png = png_res?;
+    if png_dimensions(&png).is_none() {
+        return Err(crate::tr!("ảnh không hợp lệ"));
+    }
+
+    let wm_out = wm_res.unwrap_or_default();
+    let needs_check = match (png_dimensions(&png), parse_wm_override_size(&wm_out)) {
+        (Some((iw, ih)), Some((ow, oh))) => {
+            let (tw, th) = if (iw > ih) == (ow > oh) {
+                (ow, oh)
+            } else {
+                (oh, ow)
+            };
+            tw < iw || th < ih
+        }
+        _ => false,
+    };
+
+    if !needs_check {
+        return Ok(png);
+    }
+
+    tokio::task::spawn_blocking(move || normalize_screencap_png(png, &wm_out))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_synthetic_screencap(
+        phys_w: u32,
+        phys_h: u32,
+        ox: u32,
+        oy: u32,
+        act_w: u32,
+        act_h: u32,
+        fill_outer_non_black: bool,
+    ) -> Vec<u8> {
+        let mut img = image::RgbaImage::from_pixel(
+            phys_w,
+            phys_h,
+            if fill_outer_non_black {
+                image::Rgba([18, 34, 56, 255])
+            } else {
+                image::Rgba([0, 0, 0, 255])
+            },
+        );
+        for y in oy..(oy + act_h) {
+            for x in ox..(ox + act_w) {
+                img.put_pixel(
+                    x,
+                    y,
+                    image::Rgba([((x * 7) % 250 + 5) as u8, ((y * 3) % 250 + 5) as u8, 180, 255]),
+                );
+            }
+        }
+        encode_rgba_png(img.as_raw(), phys_w, phys_h).unwrap()
+    }
+
+    #[test]
+    fn screencap_crops_wm_size_black_border_portrait_landscape_centered_and_preserves_upscaled() {
+        let wm = "Physical size: 1440x2960\nOverride size: 1080x2220\n";
+
+        // 1) Dọc (Portrait) trên Android 13 / LineageOS: khung 1440x2960 nhưng màn hình thật nằm góc trên-trái 1080x2220
+        let raw_portrait = make_synthetic_screencap(360, 740, 0, 0, 270, 555, false);
+        let cropped_p = normalize_screencap_png(
+            raw_portrait,
+            "Physical size: 360x740\nOverride size: 270x555\n",
+        );
+        assert_eq!(png_dimensions(&cropped_p), Some((270, 555)));
+        let dec_p = image::load_from_memory(&cropped_p).unwrap().to_rgba8();
+        assert_ne!(dec_p.get_pixel(0, 0).0[0], 0);
+        assert_ne!(dec_p.get_pixel(269, 554).0[0], 0);
+
+        // 2) Ngang (Landscape game): ảnh chụp xoay ngang 740x360 trong khi `wm size` vẫn báo dọc 270x555
+        let raw_landscape = make_synthetic_screencap(740, 360, 0, 0, 555, 270, false);
+        let cropped_l = normalize_screencap_png(
+            raw_landscape,
+            "Physical size: 360x740\nOverride size: 270x555\n",
+        );
+        assert_eq!(png_dimensions(&cropped_l), Some((555, 270)));
+
+        // 3) Căn giữa (Centered letterbox/pillarbox)
+        let raw_centered = make_synthetic_screencap(360, 740, 45, 92, 270, 555, false);
+        let cropped_c = normalize_screencap_png(
+            raw_centered,
+            "Physical size: 360x740\nOverride size: 270x555\n",
+        );
+        assert_eq!(png_dimensions(&cropped_c), Some((270, 555)));
+        let dec_c = image::load_from_memory(&cropped_c).unwrap().to_rgba8();
+        assert_ne!(dec_c.get_pixel(0, 0).0[2], 0);
+
+        // 4) ROM tự phóng đầy khung vật lý (vùng ngoài không phải màu đen #000000) -> tuyệt đối KHÔNG cắt!
+        let raw_upscaled = make_synthetic_screencap(360, 740, 0, 0, 270, 555, true);
+        let orig_len = raw_upscaled.len();
+        let untouched = normalize_screencap_png(
+            raw_upscaled,
+            "Physical size: 360x740\nOverride size: 270x555\n",
+        );
+        assert_eq!(png_dimensions(&untouched), Some((360, 740)));
+        assert_eq!(untouched.len(), orig_len);
+
+        // 5) Ảnh đã đúng kích thước 1080x2220 sẵn (Android 10) -> trả về nguyên vẹn 0ms không giải mã lại
+        let raw_exact = make_synthetic_screencap(270, 555, 0, 0, 270, 555, true);
+        let exact_len = raw_exact.len();
+        let passthrough = normalize_screencap_png(
+            raw_exact,
+            "Physical size: 360x740\nOverride size: 270x555\n",
+        );
+        assert_eq!(passthrough.len(), exact_len);
+
+        assert_eq!(parse_wm_override_size(wm), Some((1080, 2220)));
+
+        if let Ok(live_png_path) = std::env::var("CP_TEST_RAW_PNG") {
+            if let Ok(raw_bytes) = std::fs::read(&live_png_path) {
+                let out = normalize_screencap_png(raw_bytes, wm);
+                assert_eq!(png_dimensions(&out), Some((1080, 2220)));
+            }
+        }
+    }
 }

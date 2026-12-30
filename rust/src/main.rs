@@ -42,7 +42,7 @@ pub fn log_error(where_tag: &str, err_msg: &str) {
         let _ = std::fs::remove_file(&file);
     }
     let entry = format!(
-        "===== {} · v3.0.2 (Rust) · {text}\n\n",
+        "===== {} · v3.0.3 (Rust) · {text}\n\n",
         Local::now().format("%Y-%m-%d %H:%M:%S")
     );
     let _ = std::fs::OpenOptions::new()
