@@ -18,8 +18,8 @@ use windows_sys::Win32::System::Memory::{
     GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
 };
 use windows_sys::Win32::System::Threading::{
-    OpenProcess, QueryFullProcessImageNameW, ReleaseMutex, WaitForSingleObject,
-    PROCESS_QUERY_LIMITED_INFORMATION,
+    OpenProcess, QueryFullProcessImageNameW, ReleaseMutex, TerminateProcess, WaitForSingleObject,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
 };
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -55,6 +55,7 @@ const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
 const AF_INET_V4: u32 = 2;
 const TCP_TABLE_OWNER_PID_ALL: i32 = 5;
 pub const MIB_TCP_STATE_LISTEN: u32 = 2;
+#[allow(dead_code)]
 pub const MIB_TCP_STATE_ESTAB: u32 = 5;
 
 pub fn to_wide(s: &str) -> Vec<u16> {
@@ -140,6 +141,22 @@ pub fn app_icon_rgba_64() -> Vec<u8> {
     rgba
 }
 
+/// Kết thúc tức thì một tiến trình theo PID qua Win32 `TerminateProcess` (<0.02 ms, không sinh tiến trình con `taskkill.exe`).
+pub fn terminate_pid(pid: u32) -> bool {
+    if pid == 0 || pid == 4 || pid == std::process::id() {
+        return false;
+    }
+    unsafe {
+        let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
+        if h.is_null() {
+            return false;
+        }
+        let ok = TerminateProcess(h, 1) != 0;
+        CloseHandle(h);
+        ok
+    }
+}
+
 /// Lấy tên tệp thực thi (chữ thường, vd `"controlphone.exe"`, `"adb.exe"`) của tiến trình `pid` trực tiếp bằng Win32 (<0.02 ms, không gọi `tasklist.exe`).
 pub fn process_image_name(pid: u32) -> Option<String> {
     if pid == 0 || pid == 4 {
@@ -164,6 +181,7 @@ pub fn process_image_name(pid: u32) -> Option<String> {
     }
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug)]
 pub struct TcpRowV4 {
     pub state: u32,

@@ -422,15 +422,11 @@ impl Actions {
                 (o.contains("Success"), o.trim().to_string())
             }
             "reboot" => {
-                let mut args = adb::sel(addr);
-                args.push("reboot".to_string());
-                let _ = adb::run_adb(&args, 20_000, None).await;
+                let _ = adb::reboot_socket(addr, "", 15_000).await;
                 (true, "đang khởi động lại".to_string())
             }
             "rebootrecovery" => {
-                let mut args = adb::sel(addr);
-                args.extend(["reboot".to_string(), "recovery".to_string()]);
-                let _ = adb::run_adb(&args, 20_000, None).await;
+                let _ = adb::reboot_socket(addr, "recovery", 15_000).await;
                 (true, "đang khởi động vào recovery".to_string())
             }
             "screenshot" => {
@@ -483,9 +479,7 @@ impl Actions {
                     return (true, "Đã đặt cổng 5555 (máy chưa có IP WiFi)".to_string());
                 }
                 let target = format!("{ip}:5555");
-                let (_, out) =
-                    adb::run_adb(&["connect".to_string(), target.clone()], 10_000, None).await;
-                let ok = out.contains("connected to");
+                let (ok, out) = adb::connect_tcp(&target, 10_000, None).await;
                 if ok {
                     DeviceManager::remember_wifi(&d.id, &target);
                 }
@@ -590,8 +584,7 @@ impl Actions {
         {
             addr.push_str(":5555");
         }
-        let (_, out) = adb::run_adb(&["connect".to_string(), addr.clone()], 12_000, None).await;
-        let ok = out.contains("connected to");
+        let (ok, out) = adb::connect_tcp(&addr, 12_000, None).await;
         if ok {
             let mut st = store().state.write();
             if !st.wifi_history.iter().any(|x| x == &addr) {

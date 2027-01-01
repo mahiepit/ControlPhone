@@ -42,7 +42,7 @@ pub fn log_error(where_tag: &str, err_msg: &str) {
         let _ = std::fs::remove_file(&file);
     }
     let entry = format!(
-        "===== {} · v3.0.3 (Rust) · {text}\n\n",
+        "===== {} · v3.0.4 (Rust) · {text}\n\n",
         Local::now().format("%Y-%m-%d %H:%M:%S")
     );
     let _ = std::fs::OpenOptions::new()
@@ -143,8 +143,14 @@ fn main() {
         Box::new(move |cc| Ok(Box::new(ControlPhoneApp::new(cc, startup_mode)))),
     );
 
-    adb::kill_all_running_procs();
     store().flush();
     store().flush_ui();
+    if !selftest && store().state.read().settings.kill_adb_on_exit {
+        let _ = rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(3), adb::shutdown_server_on_exit()).await
+        });
+    } else {
+        adb::kill_all_running_procs();
+    }
     rt.shutdown_timeout(Duration::from_millis(500));
 }

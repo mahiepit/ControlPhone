@@ -315,12 +315,12 @@ impl ModePickerState {
             (on_a, on_ip, off_a)
         };
 
-        // Gỡ các socket TCP bị kẹt trạng thái "offline" cũ để `adb connect` tạo phiên sạch
+        // Gỡ các socket TCP bị kẹt trạng thái "offline" cũ để `host:connect` tạo phiên sạch
         for dead in offline_net_addrs {
             if stop.load(Ordering::Relaxed) {
                 return;
             }
-            let _ = adb::run_adb(&["disconnect".to_string(), dead], 4000, Some(stop)).await;
+            let _ = adb::disconnect_tcp(Some(&dead), 3000).await;
         }
 
         let mut probed_hp: HashSet<(String, u16)> = HashSet::new();
@@ -413,9 +413,8 @@ impl ModePickerState {
                 if stop2.load(Ordering::Relaxed) {
                     return;
                 }
-                let (_, out) =
-                    adb::run_adb(&["connect".to_string(), t], 5500, Some(&stop2)).await;
-                if out.to_ascii_lowercase().contains("connected to") {
+                let (ok, _) = adb::connect_tcp(&t, 5500, Some(&stop2)).await;
+                if ok {
                     ctx2.request_repaint();
                 }
             }));
@@ -836,15 +835,8 @@ impl ModePickerState {
                             let res2 = self.direct_result.clone();
                             let ctx2 = ui.ctx().clone();
                             tokio::spawn(async move {
-                                let _ = adb::start_server().await;
-                                let (_, out) = adb::run_adb(
-                                    &["connect".to_string(), target.clone()],
-                                    6000,
-                                    Some(&stop2),
-                                )
-                                .await;
-                                let low = out.to_ascii_lowercase();
-                                if low.contains("connected to") && !low.contains("unable") {
+                                let (ok, out) = adb::connect_tcp(&target, 6000, Some(&stop2)).await;
+                                if ok {
                                     *res2.lock() = Some(Ok(target));
                                 } else {
                                     *res2.lock() = Some(Err(out));

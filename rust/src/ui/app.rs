@@ -202,7 +202,7 @@ impl ControlPhoneApp {
             .map(|v| format!(" · FFmpeg {v}"))
             .unwrap_or_default();
         let side_foot = format!(
-            "ControlPhone v3.0.3 (Rust · Direct3D 12)\nADB: {}\nscrcpy-server 5.0{ff_ver}",
+            "ControlPhone v3.0.4 (Rust · Direct3D 12)\nADB: {}\nscrcpy-server 5.0{ff_ver}",
             adb::adb_path().display()
         );
 
@@ -1309,26 +1309,32 @@ impl eframe::App for ControlPhoneApp {
             }
         }
 
-        // Xử lý thoát gọn (chờ điện thoại bật lại màn hình thật + kill adb con)
+        // Xử lý thoát gọn (ẩn cửa sổ ngay, chờ điện thoại bật lại màn hình thật + tắt sạch ADB server để không chạy ngầm gây lag)
         if ctx.input(|i| i.viewport().close_requested()) && !self.ready_to_close.load(Ordering::Acquire) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             if !self.closing_started {
                 self.closing_started = true;
+                if let Some(picker) = self.mode_picker.take() {
+                    picker.stop_tracking();
+                }
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
                 self.close_viewer();
                 self.manager.dispose();
                 store().flush();
                 store().flush_ui();
+                let scrcpy_open = self.actions.has_open_scrcpy_children();
+                adb::mark_keep_for_scrcpy_child(scrcpy_open);
                 let kill_adb = store().state.read().settings.kill_adb_on_exit
                     && self.selftest_dir.is_none()
-                    && !self.actions.has_open_scrcpy_children();
+                    && !scrcpy_open;
                 let ready = self.ready_to_close.clone();
                 let ctx_close = ctx.clone();
                 tokio::spawn(async move {
                     if kill_adb {
-                        tokio::time::sleep(Duration::from_millis(1200)).await;
+                        tokio::time::sleep(Duration::from_millis(550)).await;
                         let _ = tokio::time::timeout(
-                            Duration::from_secs(5),
-                            adb::stop_server_if_unused(),
+                            Duration::from_secs(4),
+                            adb::shutdown_server_on_exit(),
                         )
                         .await;
                     } else {
@@ -1337,6 +1343,7 @@ impl eframe::App for ControlPhoneApp {
                     }
                     ready.store(true, Ordering::Release);
                     ctx_close.send_viewport_cmd(egui::ViewportCommand::Close);
+                    ctx_close.request_repaint();
                 });
             }
             return;
@@ -3272,8 +3279,7 @@ impl ControlPhoneApp {
             ConfirmAction::RestartAdb => {
                 let mgr = self.manager.clone();
                 tokio::spawn(async move {
-                    let _ = adb::run_adb(&["kill-server".to_string()], 15_000, None).await;
-                    let _ = adb::start_server().await;
+                    adb::restart_server().await;
                     mgr.toast(tr!("ADB đã khởi động lại"), false);
                 });
             }
@@ -4226,7 +4232,7 @@ impl ControlPhoneApp {
                         ui.checkbox(&mut s.auto_reconnect_wifi, tr!("Tự kết nối lại các máy WiFi đã từng kết nối"));
                         ui.checkbox(
                             &mut s.kill_adb_on_exit,
-                            tr!("Tắt ADB khi thoát ControlPhone (mặc định tắt: adb vẫn chạy cho các chương trình khác đang dùng điện thoại)"),
+                            tr!("Tắt ADB khi thoát ControlPhone (mặc định bật — tránh adb chạy ngầm gây lag máy; bỏ chọn nếu có phần mềm khác đang dùng chung ADB)"),
                         );
                         ui.checkbox(
                             &mut s.auto_persist_key,
@@ -4600,7 +4606,7 @@ impl ControlPhoneApp {
                         }
                         if styled_btn(ui, &self.palette, Some("copy"), &tr!("Sao chép báo cáo"), BtnKind::Default).clicked() {
                             let mut rep = vec![
-                                format!("ControlPhone v3.0.3 (Rust) diag — adb={adb_c} device={dev_c} tiles={tiles} dupSerials={dups}"),
+                                format!("ControlPhone v3.0.4 (Rust) diag — adb={adb_c} device={dev_c} tiles={tiles} dupSerials={dups}"),
                                 adb::adb_path().to_string_lossy().into_owned(),
                                 ver,
                             ];

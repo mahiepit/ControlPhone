@@ -60,6 +60,10 @@ fn null_files_path<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> 
         .unwrap_or_else(|| "/sdcard/".to_string()))
 }
 
+fn null_true<'de, D: Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    Ok(Option::<bool>::deserialize(d)?.unwrap_or(true))
+}
+
 fn default_thumb_max_size() -> u32 { 480 }
 fn default_thumb_bit_rate() -> u32 { 600_000 }
 fn default_thumb_fps() -> u32 { 15 }
@@ -112,7 +116,7 @@ pub struct Settings {
     pub prefer_transport: String,
     #[serde(default = "default_true")]
     pub auto_reconnect_wifi: bool,
-    #[serde(default, deserialize_with = "null_default")]
+    #[serde(default = "default_true", deserialize_with = "null_true")]
     pub kill_adb_on_exit: bool,
     #[serde(default = "default_true")]
     pub auto_persist_key: bool,
@@ -133,7 +137,7 @@ impl Default for Settings {
             thumb_bit_rate: 600_000,
             thumb_fps: 15,
             software_encoder: false,
-            rev: 4,
+            rev: 5,
             lan_auto: false,
             lan_ports: "5555".to_string(),
             focus_viewer: true,
@@ -144,7 +148,7 @@ impl Default for Settings {
             screen_off_on_connect: true,
             prefer_transport: "usb".to_string(),
             auto_reconnect_wifi: true,
-            kill_adb_on_exit: false,
+            kill_adb_on_exit: true,
             auto_persist_key: true,
             max_parallel_start: 6,
             max_parallel_jobs: 10,
@@ -405,6 +409,7 @@ impl StoreManager {
             }
         }
 
+        let mut migrated = false;
         if loaded.settings.rev < 3 {
             let st = &mut loaded.settings;
             if st.thumb_max_size == 480
@@ -415,10 +420,18 @@ impl StoreManager {
                 st.thumb_fps = 15;
             }
             st.rev = 3;
+            migrated = true;
         }
         if loaded.settings.rev < 4 {
             loaded.settings.software_encoder = false;
             loaded.settings.rev = 4;
+            migrated = true;
+        }
+        if loaded.settings.rev < 5 {
+            // Mặc định mới (rev 5): tự tắt ADB khi thoát ControlPhone để tránh adb chạy ngầm + Chrome poll gây lag máy
+            loaded.settings.kill_adb_on_exit = true;
+            loaded.settings.rev = 5;
+            migrated = true;
         }
         if loaded.settings.screenshot_dir.trim().is_empty() {
             let parent = self
@@ -433,6 +446,9 @@ impl StoreManager {
         }
 
         *self.state.write() = loaded;
+        if migrated && !self.save_blocked.load(Ordering::SeqCst) && self.config_path.exists() {
+            self.save();
+        }
 
         let ui_prefs = std::fs::read_to_string(&self.ui_path)
             .ok()
@@ -980,5 +996,33 @@ mod tests {
             let round = serde_json::to_string(&ui).expect("serialize prod native-ui.json");
             let _ui2: UiPrefs = serde_json::from_str(&round).expect("roundtrip prod native-ui.json");
         }
+    }
+
+    #[test]
+    fn rev_4_migrates_kill_adb_on_exit_to_true_and_rev_5_preserves_manual_choice() {
+        let tmp = std::env::temp_dir().join(format!("cp-rust-rev5-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        // 1) Cấu hình cũ rev=4 có killAdbOnExit=false -> tự nâng cấp lên rev=5, kill_adb_on_exit=true
+        std::fs::write(
+            tmp.join("config.json"),
+            r#"{"settings":{"rev":4,"killAdbOnExit":false},"devices":{}}"#,
+        )
+        .unwrap();
+        let mgr = StoreManager::new(tmp.clone());
+        mgr.load();
+        assert_eq!(mgr.state.read().settings.rev, 5);
+        assert!(mgr.state.read().settings.kill_adb_on_exit);
+
+        // 2) Nếu người dùng đã ở rev=5 và chủ động tắt killAdbOnExit=false -> giữ nguyên false
+        mgr.state.write().settings.kill_adb_on_exit = false;
+        mgr.flush();
+        let mgr2 = StoreManager::new(tmp.clone());
+        mgr2.load();
+        assert_eq!(mgr2.state.read().settings.rev, 5);
+        assert!(!mgr2.state.read().settings.kill_adb_on_exit);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -575,12 +575,7 @@ impl DeviceManager {
                     }
                     let base = adb::split_addr(&saddr).0.to_string();
                     if state.as_deref() == Some("offline") {
-                        let _ = adb::run_adb(
-                            &["disconnect".to_string(), base.clone()],
-                            5000,
-                            Some(&me.stopping),
-                        )
-                        .await;
+                        let _ = adb::disconnect_tcp(Some(&base), 4000).await;
                     }
                     let reachable = if let Some((h, p)) = Self::try_parse_host_port(&base) {
                         if h.parse::<IpAddr>().is_ok() {
@@ -594,9 +589,7 @@ impl DeviceManager {
                         true
                     };
                     if reachable && !me.stopping.load(Ordering::Relaxed) {
-                        let _ =
-                            adb::run_adb(&["connect".to_string(), base], 6000, Some(&me.stopping))
-                                .await;
+                        let _ = adb::connect_tcp(&base, 6000, Some(&me.stopping)).await;
                     }
                 }
             });
@@ -709,12 +702,7 @@ impl DeviceManager {
                         let stop_ref = self.clone();
                         let base = adb::split_addr(&saddr).0.to_string();
                         tokio::spawn(async move {
-                            let _ = adb::run_adb(
-                                &["connect".to_string(), base],
-                                6000,
-                                Some(&stop_ref.stopping),
-                            )
-                            .await;
+                            let _ = adb::connect_tcp(&base, 6000, Some(&stop_ref.stopping)).await;
                         });
                     }
                 }
@@ -1864,7 +1852,7 @@ impl DeviceManager {
         }
         let di = d.inner.read();
         let entry = format!(
-            "===== {} · ControlPhone 3.0.1 (Rust) · {} {} · Android {} (SDK {}) · lần lỗi liên tiếp: {}\nLỗi: {error}\n{}\n\n",
+            "===== {} · ControlPhone 3.0.4 (Rust) · {} {} · Android {} (SDK {}) · lần lỗi liên tiếp: {}\nLỗi: {error}\n{}\n\n",
             Local::now().format("%Y-%m-%d %H:%M:%S"),
             di.manufacturer,
             di.model,
@@ -3266,11 +3254,7 @@ impl DeviceManager {
                     if me.stopping.load(Ordering::Relaxed) {
                         return;
                     }
-                    let (_, out) =
-                        adb::run_adb(&["connect".to_string(), t.clone()], 6000, Some(&me.stopping))
-                            .await;
-                    let low = out.to_ascii_lowercase();
-                    let ok = low.contains("connected to") && !low.contains("unable");
+                    let (ok, _) = adb::connect_tcp(&t, 6000, Some(&me.stopping)).await;
                     let mut g = me.inner.write();
                     if ok {
                         g.wifi_backoff.remove(&t);
@@ -3367,11 +3351,7 @@ impl DeviceManager {
                     if me.stopping.load(Ordering::Relaxed) {
                         return;
                     }
-                    let (_, out) =
-                        adb::run_adb(&["connect".to_string(), t.clone()], 8000, Some(&me.stopping))
-                            .await;
-                    let low = out.to_ascii_lowercase();
-                    let ok = low.contains("connected to") && !low.contains("unable");
+                    let (ok, _) = adb::connect_tcp(&t, 8000, Some(&me.stopping)).await;
                     let mut g = me.inner.write();
                     if ok {
                         g.lan_backoff.remove(&t);
@@ -3449,10 +3429,7 @@ impl DeviceManager {
                 }
             }
         } else if !listening {
-            let mut args = adb::sel(addr);
-            args.extend(["tcpip".to_string(), port_s]);
-            let (code, out) = adb::run_adb(&args, 15_000, None).await;
-            if code != 0 {
+            if let Err(out) = adb::tcpip_socket(addr, port, 15_000).await {
                 return (false, out);
             }
         }
@@ -3545,9 +3522,7 @@ impl DeviceManager {
             return (false, REPLACED.to_string());
         }
         if !listening {
-            let mut args = adb::sel(addr);
-            args.extend(["tcpip".to_string(), "5555".to_string()]);
-            let _ = adb::run_adb(&args, 15_000, None).await;
+            let _ = adb::tcpip_socket(addr, 5555, 15_000).await;
             tokio::time::sleep(Duration::from_millis(2500)).await;
         }
         let mut last_out = String::new();
@@ -3559,8 +3534,8 @@ impl DeviceManager {
             if d.switch_seq.load(Ordering::SeqCst) != seq {
                 return (false, REPLACED.to_string());
             }
-            let (_, out) = adb::run_adb(&["connect".to_string(), target.clone()], 10_000, None).await;
-            ok = out.contains("connected to");
+            let (cok, out) = adb::connect_tcp(&target, 10_000, None).await;
+            ok = cok;
             last_out = out;
             if ok {
                 break;
@@ -3574,7 +3549,7 @@ impl DeviceManager {
         }
         if d.switch_seq.load(Ordering::SeqCst) != seq {
             if store().meta(&d.id).prefer.as_deref() == Some("usb") {
-                let _ = adb::run_adb(&["disconnect".to_string(), target.clone()], 8000, None).await;
+                let _ = adb::disconnect_tcp(Some(&target), 8000).await;
                 store().update_meta(&d.id, |m| {
                     if m.prefer.as_deref() == Some("usb") && m.wifi.as_deref() == Some(target.as_str()) {
                         m.wifi = None;
@@ -3646,7 +3621,7 @@ impl DeviceManager {
                 return (false, REPLACED.to_string());
             }
             let base = s.split("@t").next().unwrap_or(&s).to_string();
-            let _ = adb::run_adb(&["disconnect".to_string(), base], 8000, None).await;
+            let _ = adb::disconnect_tcp(Some(&base), 8000).await;
         }
         (true, "Đã chuyển về USB".to_string())
     }
@@ -3668,7 +3643,7 @@ impl DeviceManager {
         };
         for addr in dead {
             tokio::spawn(async move {
-                let _ = adb::run_adb(&["disconnect".to_string(), addr], 8000, None).await;
+                let _ = adb::disconnect_tcp(Some(&addr), 6000).await;
             });
         }
     }
@@ -3801,8 +3776,8 @@ impl DeviceManager {
                 }
                 let a = format!("{ip}:15555");
                 me.healing.lock().insert(a.clone());
-                let (_, out) = adb::run_adb(&["connect".to_string(), a.clone()], 8000, None).await;
-                if out.contains("connected to") {
+                let (ok_c, _) = adb::connect_tcp(&a, 8000, Some(&me.stopping)).await;
+                if ok_c {
                     let mut ids = String::new();
                     for _ in 0..3 {
                         if let Ok(s) = adb::shell(
@@ -3833,7 +3808,7 @@ impl DeviceManager {
                         found.insert(hit.to_string(), (a.clone(), aid));
                     }
                 }
-                let _ = adb::run_adb(&["disconnect".to_string(), a.clone()], 5000, None).await;
+                let _ = adb::disconnect_tcp(Some(&a), 5000).await;
                 me.healing.lock().remove(&a);
             }
 
@@ -3872,8 +3847,8 @@ impl DeviceManager {
 
     pub async fn heal_via_xwdb(usb_addr: &str, xw: &str, expect_aid: Option<&str>) -> String {
         let r = async {
-            let (_, out) = adb::run_adb(&["connect".to_string(), xw.to_string()], 10_000, None).await;
-            if !out.contains("connected to") {
+            let (ok_c, out) = adb::connect_tcp(xw, 10_000, None).await;
+            if !ok_c {
                 return out;
             }
             let mut aid = String::new();
@@ -3900,13 +3875,15 @@ impl DeviceManager {
             if ok { String::new() } else { msg }
         }
         .await;
-        let _ = adb::run_adb(&["disconnect".to_string(), xw.to_string()], 8000, None).await;
+        let _ = adb::disconnect_tcp(Some(xw), 8000).await;
         if !r.is_empty() {
             return r;
         }
-        let mut rec_args = adb::sel(usb_addr);
-        rec_args.push("reconnect".to_string());
-        let _ = adb::run_adb(&rec_args, 8000, None).await;
+        if !adb::reconnect_device_socket(usb_addr, 6000).await {
+            let mut rec_args = adb::sel(usb_addr);
+            rec_args.push("reconnect".to_string());
+            let _ = adb::run_adb(&rec_args, 8000, None).await;
+        }
         for _ in 0..15 {
             tokio::time::sleep(Duration::from_millis(1000)).await;
             if let Ok(top) = adb::shell(

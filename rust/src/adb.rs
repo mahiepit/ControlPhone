@@ -10,7 +10,7 @@ use tokio::net::TcpStream;
 use tokio::sync::{watch, Semaphore};
 
 use crate::win32::{
-    find_asset, list_ipv4_tcp_table, process_image_name, CommandNoWindowExt, MIB_TCP_STATE_ESTAB,
+    find_asset, list_ipv4_tcp_table, process_image_name, terminate_pid, CommandNoWindowExt,
     MIB_TCP_STATE_LISTEN,
 };
 
@@ -33,9 +33,20 @@ pub struct OtherServer {
 static ADB_PORT: OnceLock<u16> = OnceLock::new();
 static ADB_PATH: OnceLock<PathBuf> = OnceLock::new();
 static EXITING: AtomicBool = AtomicBool::new(false);
+static SHUTDOWN_DONE: AtomicBool = AtomicBool::new(false);
+static KEEP_FOR_SCRCPY_CHILD: AtomicBool = AtomicBool::new(false);
 static EXIT_WATCH: OnceLock<watch::Sender<bool>> = OnceLock::new();
 static START_GATE: OnceLock<Arc<Semaphore>> = OnceLock::new();
+static SERVER_BOOT_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 static RUNNING_PIDS: OnceLock<Mutex<HashSet<u32>>> = OnceLock::new();
+
+pub fn mark_keep_for_scrcpy_child(keep: bool) {
+    KEEP_FOR_SCRCPY_CHILD.store(keep, Ordering::Release);
+}
+
+pub fn should_keep_for_scrcpy_child() -> bool {
+    KEEP_FOR_SCRCPY_CHILD.load(Ordering::Acquire)
+}
 
 pub fn port() -> u16 {
     *ADB_PORT.get_or_init(|| {
@@ -270,14 +281,11 @@ pub fn kill_all_running_procs() {
 }
 
 fn kill_pid_tree_sync(pid: u32) {
-    let _ = std::process::Command::new("taskkill")
-        .args(["/F", "/T", "/PID", &pid.to_string()])
-        .creation_flags_no_window()
-        .status();
+    let _ = terminate_pid(pid);
 }
 
 async fn kill_pid_tree_async(pid: u32) {
-    let _ = tokio::task::spawn_blocking(move || kill_pid_tree_sync(pid)).await;
+    let _ = terminate_pid(pid);
 }
 
 /// Chạy tiến trình adb.exe (chỉ dùng cho push / pull / install / connect / start-server / kill-server).
@@ -430,8 +438,133 @@ pub async fn run_adb(
     (code, combined)
 }
 
+/// Đảm bảo ADB server đang lắng nghe trên cổng 5037.
+/// Kiểm tra qua socket trước (<0.5 ms, 0 tiến trình `adb.exe` sinh ra nếu server đã chạy!) và khoá chống khởi động trùng.
 pub async fn start_server() -> (i32, String) {
+    if EXITING.load(Ordering::SeqCst) {
+        return (1, "cancelled".to_string());
+    }
+    if host_query(port(), "host:version", 700).await.is_ok() {
+        return (0, String::new());
+    }
+    let lock = SERVER_BOOT_LOCK.get_or_init(|| tokio::sync::Mutex::new(()));
+    let _guard = lock.lock().await;
+    if EXITING.load(Ordering::SeqCst) {
+        return (1, "cancelled".to_string());
+    }
+    if host_query(port(), "host:version", 700).await.is_ok() {
+        return (0, String::new());
+    }
     run_adb(&["start-server".to_string()], 20_000, None).await
+}
+
+/// Kết nối ADB qua TCP/IP trực tiếp bằng giao thức socket `host:connect:<addr>` (0 tiến trình `adb.exe` con, chống tràn tiến trình trên dàn 100+ máy!).
+pub async fn connect_tcp(
+    addr: &str,
+    timeout_ms: u64,
+    cancelled: Option<&AtomicBool>,
+) -> (bool, String) {
+    let target = split_addr(addr).0.trim();
+    if target.is_empty() {
+        return (false, "Thiếu địa chỉ".to_string());
+    }
+    if EXITING.load(Ordering::SeqCst)
+        || cancelled.map(|c| c.load(Ordering::Acquire)).unwrap_or(false)
+    {
+        return (false, "cancelled".to_string());
+    }
+    let cmd = format!("host:connect:{target}");
+    let res = match host_query(port(), &cmd, timeout_ms).await {
+        Ok(s) => Ok(s),
+        Err(_) => {
+            if EXITING.load(Ordering::SeqCst)
+                || cancelled.map(|c| c.load(Ordering::Acquire)).unwrap_or(false)
+            {
+                return (false, "cancelled".to_string());
+            }
+            let _ = start_server().await;
+            host_query(port(), &cmd, timeout_ms).await
+        }
+    };
+    match res {
+        Ok(out) => {
+            let trimmed = out.trim().to_string();
+            let low = trimmed.to_ascii_lowercase();
+            let ok = low.contains("connected to")
+                && !low.contains("unable")
+                && !low.contains("failed")
+                && !low.contains("cannot");
+            (ok, trimmed)
+        }
+        Err(e) => (false, e),
+    }
+}
+
+/// Ngắt kết nối 1 máy TCP/IP (hoặc toàn bộ máy TCP/IP khi `addr = None`) trực tiếp qua socket `host:disconnect:` (0 tiến trình `adb.exe` con).
+pub async fn disconnect_tcp(addr: Option<&str>, timeout_ms: u64) -> bool {
+    let target = addr.map(|a| split_addr(a).0.trim()).unwrap_or("");
+    host_query(port(), &format!("host:disconnect:{target}"), timeout_ms)
+        .await
+        .is_ok()
+}
+
+/// Bật chế độ `adbd` lắng nghe TCP cổng `tcp_port` trên thiết bị trực tiếp qua socket (0 tiến trình `adb.exe` con).
+pub async fn tcpip_socket(addr: &str, tcp_port: u16, timeout_ms: u64) -> Result<String, String> {
+    let mut sock = open_service(Some(addr), &format!("tcpip:{tcp_port}"), timeout_ms).await?;
+    let mut buf = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_millis(timeout_ms), sock.read_to_end(&mut buf)).await;
+    Ok(String::from_utf8_lossy(&buf).trim().to_string())
+}
+
+/// Gửi lệnh khởi động lại máy (`""` hoặc `"recovery"`) trực tiếp qua socket (0 tiến trình `adb.exe` con).
+pub async fn reboot_socket(addr: &str, target: &str, timeout_ms: u64) -> Result<(), String> {
+    let _sock = open_service(Some(addr), &format!("reboot:{target}"), timeout_ms).await?;
+    Ok(())
+}
+
+/// Yêu cầu ADB server làm mới lại kết nối tới thiết bị (`host:reconnect` trên transport của máy, 0 tiến trình `adb.exe` con).
+pub async fn reconnect_device_socket(addr: &str, timeout_ms: u64) -> bool {
+    if let Ok(mut sock) = open_service(Some(addr), "reconnect", timeout_ms).await {
+        let mut buf = [0u8; 64];
+        let _ = tokio::time::timeout(Duration::from_millis(1000), sock.read(&mut buf)).await;
+        return true;
+    }
+    false
+}
+
+fn find_listening_adb_pids(target_port: u16) -> Vec<u32> {
+    let mut pids = Vec::new();
+    for r in list_ipv4_tcp_table() {
+        if r.state == MIB_TCP_STATE_LISTEN
+            && r.local_port == target_port
+            && (r.local_ip == [127, 0, 0, 1] || r.local_ip == [0, 0, 0, 0])
+            && r.pid != 0
+            && !pids.contains(&r.pid)
+        {
+            if process_image_name(r.pid).as_deref() == Some("adb.exe") {
+                pids.push(r.pid);
+            }
+        }
+    }
+    pids
+}
+
+/// Khởi động lại ADB server sạch sẽ khi người dùng bấm "Khởi động lại ADB" (không để tiến trình cũ treo cổng 5037).
+pub async fn restart_server() {
+    let p = port();
+    let _ = disconnect_tcp(None, 1000).await;
+    let _ = host_query(p, "host:kill", 2000).await;
+    for _ in 0..12 {
+        if find_listening_adb_pids(p).is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    for pid in find_listening_adb_pids(p) {
+        let _ = terminate_pid(pid);
+    }
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let _ = start_server().await;
 }
 
 pub fn pub_key_path() -> Option<PathBuf> {
@@ -514,44 +647,46 @@ pub async fn persist_adb_key(addr: &str) -> (bool, String) {
     }
 }
 
-pub async fn stop_server_if_unused() -> String {
+/// Tắt hoàn toàn ADB server khi thoát ControlPhone:
+/// - Ngắt toàn bộ kết nối TCP/WiFi/LAN (`host:disconnect:`) để giải phóng socket cho điện thoại.
+/// - Gửi `host:kill` trực tiếp qua socket (không sinh tiến trình `adb.exe` con).
+/// - Không bị đánh lừa bởi Chrome / `chrome-headless-shell` (`DevToolsAdbBridge` tự bám cổng 5037 gây 100% CPU).
+/// - Nếu sau 1.2 giây tiến trình `adb.exe` trên cổng 5037 vẫn bị treo, dùng Win32 `TerminateProcess` dọn dẹp dứt điểm 100%.
+pub async fn shutdown_server_on_exit() -> String {
     kill_all_running_procs();
     if std::env::var_os("CP_KEEP_ADB").is_some() {
         return "CP_KEEP_ADB set - keeping adb running".to_string();
     }
-    let target_port = port();
-    let my_pid = std::process::id();
-    for attempt in 0..3 {
-        let rows = list_ipv4_tcp_table();
-        let Some(listen) = rows.iter().find(|r| {
-            r.state == MIB_TCP_STATE_LISTEN
-                && r.local_port == target_port
-                && (r.local_ip == [127, 0, 0, 1] || r.local_ip == [0, 0, 0, 0])
-        }) else {
-            return if attempt > 0 {
-                format!("adb stopped (restarted {attempt}x, stopped again)")
-            } else {
-                "adb already stopped".to_string()
-            };
-        };
-        let adb_pid = listen.pid;
-        let others: HashSet<u32> = rows
-            .iter()
-            .filter(|r| {
-                r.state == MIB_TCP_STATE_ESTAB
-                    && r.remote_ip == [127, 0, 0, 1]
-                    && r.remote_port == target_port
-            })
-            .map(|r| r.pid)
-            .filter(|&p| p != 0 && p != my_pid && p != adb_pid)
-            .collect();
-        if !others.is_empty() {
-            return format!("adb is in use by {:?} - keeping it running", others);
-        }
-        let _ = run_adb(&["kill-server".to_string()], 8_000, None).await;
-        tokio::time::sleep(Duration::from_millis(1200)).await;
+    if should_keep_for_scrcpy_child() {
+        return "external scrcpy child open - keeping adb running".to_string();
     }
-    "adb keeps restarting - left running".to_string()
+    if SHUTDOWN_DONE.swap(true, Ordering::AcqRel) {
+        return "already shut down".to_string();
+    }
+
+    let target_port = port();
+    if find_listening_adb_pids(target_port).is_empty() {
+        return "adb already stopped".to_string();
+    }
+
+    // 1) Ngắt toàn bộ kết nối TCP/IP tới dàn điện thoại và gửi lệnh tự thoát qua socket
+    let _ = disconnect_tcp(None, 800).await;
+    let _ = host_query(target_port, "host:kill", 1500).await;
+
+    // 2) Chờ tối đa 1.2 giây cho adb server thoát êm
+    for _ in 0..15 {
+        if find_listening_adb_pids(target_port).is_empty() {
+            return "adb stopped cleanly via host:kill".to_string();
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+    }
+
+    // 3) Nếu adb.exe vẫn kẹt handle hoặc không chịu thoát -> kết thúc trực tiếp qua Win32 API
+    let stuck = find_listening_adb_pids(target_port);
+    for pid in &stuck {
+        let _ = terminate_pid(*pid);
+    }
+    "adb force-terminated via Win32 TerminateProcess".to_string()
 }
 
 async fn host_query(p: u16, cmd: &str, timeout_ms: u64) -> Result<String, String> {
